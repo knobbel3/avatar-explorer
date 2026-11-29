@@ -224,16 +224,72 @@ textarea {
   cursor: not-allowed;
 }
 
-.cookie-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--muted);
+.account-btn {
+  padding: 0 10px 0 7px;
+  gap: 7px;
 }
 
-.cookie-dot.on {
+.account-btn.invalid {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+[data-theme="light"] .account-btn.invalid {
+  color: #b91c1c;
+}
+
+.account-btn-label {
+  max-width: 112px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 640px) {
+  .account-btn-label {
+    display: none;
+  }
+}
+
+.account-mini-avatar-wrap {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.account-mini-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--plinth-bg);
+  display: block;
+}
+
+.account-mini-avatar-wrap .account-dot {
+  position: absolute;
+  bottom: -1px;
+  right: -1px;
+  border: 1.5px solid var(--surface);
+}
+
+.account-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+
+.account-dot.on {
   background: var(--success);
   box-shadow: 0 0 6px var(--success);
+}
+
+.account-dot.error {
+  background: var(--danger);
+  box-shadow: 0 0 6px var(--danger);
 }
 
 .count-pill {
@@ -994,21 +1050,139 @@ kbd {
   background: var(--border);
 }
 
-.cookie-textarea {
+/* Account Popover */
+.account-popover {
+  position: absolute;
+  top: 44px;
+  right: 0;
+  width: min(312px, calc(100vw - 24px));
+  z-index: 46;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.account-checking {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 4px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.account-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.account-card-avatar {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--plinth-bg);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.account-card-avatar img {
   width: 100%;
-  padding: 8px 10px;
-  border-radius: 8px;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.account-card-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-card-name {
+  font-size: 0.92rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-card-handle {
+  font-size: 0.76rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: 0.7rem;
+  font-weight: 500;
+}
+
+.account-status-pill.ok {
+  color: var(--success);
+}
+
+.session-only-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.74rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.cookie-password-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.74rem;
-  resize: vertical;
+  font-size: 0.84rem;
 }
 
-.cookie-textarea:focus {
+.cookie-password-input:focus {
   outline: none;
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.account-inline-error {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+  font-size: 0.76rem;
+  line-height: 1.35;
+}
+
+[data-theme="light"] .account-inline-error {
+  color: #b91c1c;
+}
+
+.account-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
 }
 
 /* Quick-Look Lightbox Modal */

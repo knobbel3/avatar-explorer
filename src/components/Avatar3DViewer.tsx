@@ -6,8 +6,8 @@ import type { Avatar3DManifestResponse } from "@/lib/types";
 
 interface Avatar3DViewerProps {
   userId: number;
-  cookie: string;
-  onRequireCookie?: () => void;
+  authNonce: number;
+  onRequireAuth?: () => void;
   onFallback2D?: () => void;
 }
 
@@ -15,8 +15,8 @@ const manifestCache = new Map<number, Avatar3DManifestResponse>();
 
 export function Avatar3DViewer({
   userId,
-  cookie,
-  onRequireCookie,
+  authNonce,
+  onRequireAuth,
   onFallback2D,
 }: Avatar3DViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -49,9 +49,7 @@ export function Avatar3DViewer({
       try {
         let manifest = manifestCache.get(userId);
         if (!manifest) {
-          const headers: Record<string, string> = {};
-          if (cookie) headers["x-roblox-cookie"] = cookie;
-          const res = await fetch(`/api/users/${userId}/avatar-3d`, { headers });
+          const res = await fetch(`/api/users/${userId}/avatar-3d`);
           const data = (await res.json().catch(() => ({}))) as Partial<Avatar3DManifestResponse> & {
             error?: string;
             code?: string;
@@ -258,7 +256,7 @@ export function Avatar3DViewer({
       resetCameraRef.current = null;
       cleanupWebGL?.();
     };
-  }, [userId, cookie]);
+  }, [userId, authNonce]);
 
   return (
     <div className="viewer-3d-root">
@@ -275,9 +273,9 @@ export function Avatar3DViewer({
         <div className="viewer-3d-overlay error">
           <p>{errorMsg}</p>
           <div style={{ display: "flex", gap: 8 }}>
-            {needsCookie && onRequireCookie && (
-              <button type="button" className="pill-btn primary" onClick={onRequireCookie}>
-                Add Cookie in Settings
+            {needsCookie && onRequireAuth && (
+              <button type="button" className="pill-btn primary" onClick={onRequireAuth}>
+                Connect Roblox
               </button>
             )}
             {onFallback2D && (

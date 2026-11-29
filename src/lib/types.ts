@@ -68,6 +68,24 @@ export interface HealthResponse {
   hasEnvCookie: boolean;
 }
 
+export type AuthSessionStatus = "authenticated" | "invalid" | "none";
+export type AuthSessionSource = "cookie" | "env" | null;
+
+export interface AuthenticatedRobloxUser {
+  id: number;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+}
+
+export interface AuthSessionResponse {
+  status: AuthSessionStatus;
+  source: AuthSessionSource;
+  user: AuthenticatedRobloxUser | null;
+  hasEnvCookie: boolean;
+  error?: string;
+}
+
 export type BranchStatus = "idle" | "prefetching" | "ready" | "loading" | "error";
 
 export interface WorkspaceBranch {

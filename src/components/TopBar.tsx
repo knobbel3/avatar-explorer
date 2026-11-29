@@ -1,26 +1,39 @@
 "use client";
 
-import { Contrast, Heart, Moon, PanelLeft, Search, SlidersHorizontal, Sun } from "lucide-react";
-import type { PlinthTone, UserPreferences } from "@/lib/types";
+import {
+  Contrast,
+  Heart,
+  KeyRound,
+  Moon,
+  PanelLeft,
+  Search,
+  SlidersHorizontal,
+  Sun,
+} from "lucide-react";
+import type { AuthSessionResponse, AvatarUser, PlinthTone, UserPreferences } from "@/lib/types";
+import { AccountPopover } from "./AccountPopover";
 import { SettingsPopover } from "./SettingsPopover";
 
 interface TopBarProps {
   searchInput: string;
   savedCount: number;
-  cookieActive: boolean;
-  cookie: string;
-  hasEnvCookie: boolean;
+  authSession: AuthSessionResponse;
+  authChecking: boolean;
   prefs: UserPreferences;
+  accountOpen: boolean;
   settingsOpen: boolean;
   onSearchInputChange: (val: string) => void;
   onSubmitSearch: () => void;
   onToggleSidebar: () => void;
   onOpenSaved: () => void;
+  onToggleAccount: () => void;
+  onCloseAccount: () => void;
   onToggleSettings: () => void;
   onCloseSettings: () => void;
   onUpdatePrefs: (patch: Partial<UserPreferences>) => void;
-  onSaveCookie: (cookie: string, sessionOnly: boolean) => void;
-  onClearCookie: () => void;
+  onAuthVerified: (session: AuthSessionResponse, sessionOnly: boolean) => void;
+  onAuthDisconnected: (session: AuthSessionResponse) => void;
+  onExploreSelf: (user: AvatarUser) => void;
 }
 
 const NEXT_PLINTH: Record<PlinthTone, PlinthTone> = {
@@ -32,21 +45,27 @@ const NEXT_PLINTH: Record<PlinthTone, PlinthTone> = {
 export function TopBar({
   searchInput,
   savedCount,
-  cookieActive,
-  cookie,
-  hasEnvCookie,
+  authSession,
+  authChecking,
   prefs,
+  accountOpen,
   settingsOpen,
   onSearchInputChange,
   onSubmitSearch,
   onToggleSidebar,
   onOpenSaved,
+  onToggleAccount,
+  onCloseAccount,
   onToggleSettings,
   onCloseSettings,
   onUpdatePrefs,
-  onSaveCookie,
-  onClearCookie,
+  onAuthVerified,
+  onAuthDisconnected,
+  onExploreSelf,
 }: TopBarProps) {
+  const isAuth = authSession.status === "authenticated" && Boolean(authSession.user);
+  const isInvalid = authSession.status === "invalid";
+
   return (
     <header className="topbar">
       <div className="topbar-left">
@@ -87,7 +106,11 @@ export function TopBar({
           title="Open Saved Avatars"
           onClick={onOpenSaved}
         >
-          <Heart size={14} color={savedCount > 0 ? "var(--heart)" : "currentColor"} fill={savedCount > 0 ? "var(--heart)" : "none"} />
+          <Heart
+            size={14}
+            color={savedCount > 0 ? "var(--heart)" : "currentColor"}
+            fill={savedCount > 0 ? "var(--heart)" : "none"}
+          />
           <span>Saved</span>
           <span className="count-pill">{savedCount}</span>
         </button>
@@ -112,23 +135,67 @@ export function TopBar({
 
         <button
           type="button"
-          className={`pill-btn ${settingsOpen ? "active" : ""}`}
-          title="Resolution, density & Roblox cookie"
+          className={`icon-btn ${settingsOpen ? "active" : ""}`}
+          title="Display settings"
           onClick={onToggleSettings}
         >
-          <span className={`cookie-dot ${cookieActive ? "on" : ""}`} />
-          <SlidersHorizontal size={14} />
+          <SlidersHorizontal size={15} />
+        </button>
+
+        <button
+          type="button"
+          className={`pill-btn account-btn ${accountOpen ? "active" : ""} ${isInvalid ? "invalid" : ""}`}
+          title={
+            isAuth
+              ? `Signed in as @${authSession.user!.username}`
+              : isInvalid
+                ? "Roblox cookie expired or invalid"
+                : "Connect Roblox account"
+          }
+          onClick={onToggleAccount}
+        >
+          {isAuth && authSession.user?.avatarUrl ? (
+            <span className="account-mini-avatar-wrap">
+              <img
+                className="account-mini-avatar"
+                src={authSession.user.avatarUrl}
+                alt={authSession.user.displayName}
+              />
+              <span className="account-dot on" />
+            </span>
+          ) : (
+            <>
+              <span className={`account-dot ${isAuth ? "on" : isInvalid ? "error" : "off"}`} />
+              {!isAuth && !isInvalid && <KeyRound size={13} />}
+            </>
+          )}
+          <span className="account-btn-label">
+            {isAuth
+              ? authSession.user!.username || authSession.user!.displayName
+              : isInvalid
+                ? "Expired"
+                : authChecking
+                  ? "Checking"
+                  : "Connect"}
+          </span>
         </button>
 
         <SettingsPopover
           open={settingsOpen}
           prefs={prefs}
-          cookie={cookie}
-          hasEnvCookie={hasEnvCookie}
           onClose={onCloseSettings}
           onUpdatePrefs={onUpdatePrefs}
-          onSaveCookie={onSaveCookie}
-          onClearCookie={onClearCookie}
+        />
+
+        <AccountPopover
+          open={accountOpen}
+          session={authSession}
+          checking={authChecking}
+          defaultSessionOnly={prefs.cookieSessionOnly}
+          onClose={onCloseAccount}
+          onVerified={onAuthVerified}
+          onDisconnected={onAuthDisconnected}
+          onExploreSelf={onExploreSelf}
         />
       </div>
     </header>

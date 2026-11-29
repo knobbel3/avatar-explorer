@@ -1,6 +1,6 @@
 # Roblox Avatar Graph Explorer (Next.js + TypeScript)
 
-Fast Next.js App Router + TypeScript web application for discovering Roblox player avatars across friend lists without opening tabs or waiting for Roblox's sequential 18-card headshot pagination.
+Fast Next.js App Router + TypeScript web application for discovering Roblox player avatars across friend lists with an Arc-style exploration sidebar, seamless infinite scroll, and interactive 2D/3D Quick-Look.
 
 ## Run
 
@@ -18,11 +18,11 @@ npm start
 
 Open `http://127.0.0.1:3000`.
 
-### Optional `.ROBLOSECURITY` environment variable
+### Roblox Account Connection (`.ROBLOSECURITY`)
 
-`friends.roblox.com` requires an authenticated `.ROBLOSECURITY` cookie to read friend lists (`401`/`403` when unauthenticated). You can either:
-- Click **Session Cookie** in the UI (stored in browser `sessionStorage` only and sent to your local `127.0.0.1` Next.js server), or
-- Start the server with `ROBLOSECURITY`:
+`friends.roblox.com` and 3D avatar meshes require an authenticated `.ROBLOSECURITY` session cookie:
+- Click **Connect** in the top bar and paste your `.ROBLOSECURITY` value into the masked input. The local server verifies it against Roblox and stores it in an `HttpOnly; SameSite=Strict` cookie (`rbx_session`) on `127.0.0.1` (30-day persistence by default, or **Session only** when checked), so browser JS and `localStorage` never retain your raw token.
+- Alternatively, start the server with `ROBLOSECURITY` in your environment:
   ```powershell
   $env:ROBLOSECURITY="your_cookie_value"
   npm run dev

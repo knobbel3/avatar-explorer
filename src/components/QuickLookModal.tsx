@@ -20,7 +20,7 @@ import { Avatar3DViewer } from "./Avatar3DViewer";
 
 interface QuickLookModalProps {
   user: AvatarUser | null;
-  cookie: string;
+  authNonce: number;
   hasPrev: boolean;
   hasNext: boolean;
   isSaved: boolean;
@@ -32,7 +32,7 @@ interface QuickLookModalProps {
   onQueueBranch: (user: AvatarUser) => void;
   onJumpBranch: (user: AvatarUser) => void;
   onCopyText: (text: string, label: string) => void;
-  onOpenSettings: () => void;
+  onOpenAccount: () => void;
 }
 
 const hdCache = new Map<number, string>();
@@ -40,7 +40,7 @@ const detailsCache = new Map<number, AvatarDetailsResponse>();
 
 export function QuickLookModal({
   user,
-  cookie,
+  authNonce,
   hasPrev,
   hasNext,
   isSaved,
@@ -52,7 +52,7 @@ export function QuickLookModal({
   onQueueBranch,
   onJumpBranch,
   onCopyText,
-  onOpenSettings,
+  onOpenAccount,
 }: QuickLookModalProps) {
   const [renderMode, setRenderMode] = useState<"2d" | "3d">("2d");
   const [hdUrl, setHdUrl] = useState<string | null>(null);
@@ -170,8 +170,8 @@ export function QuickLookModal({
               <Avatar3DViewer
                 key={user.id}
                 userId={user.id}
-                cookie={cookie}
-                onRequireCookie={onOpenSettings}
+                authNonce={authNonce}
+                onRequireAuth={onOpenAccount}
                 onFallback2D={() => setRenderMode("2d")}
               />
             ) : displayUrl ? (

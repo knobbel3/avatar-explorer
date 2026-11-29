@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import type {
+  AuthenticatedRobloxUser,
   Avatar3DManifestResponse,
   AvatarDetailsResponse,
   AvatarSize,
@@ -11,6 +13,8 @@ import type {
   Vec3,
   WornItem,
 } from "./types";
+
+export const SESSION_COOKIE_NAME = "rbx_session";
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
@@ -46,15 +50,64 @@ export function normalizeAvatarSize(size: string | null | undefined, fallback: A
   return fallback;
 }
 
-export function getEnvCookie(): string {
-  return (process.env.ROBLOSECURITY || "").trim().replace(/^\.ROBLOSECURITY=/i, "");
+export function cleanRobloxCookie(raw: string | null | undefined): string {
+  return (raw || "").trim().replace(/^\.ROBLOSECURITY=/i, "");
 }
 
-export function resolveRequestCookie(headerValue: string | null): string {
-  if (headerValue && headerValue.trim()) {
-    return headerValue.trim().replace(/^\.ROBLOSECURITY=/i, "");
-  }
+export function getEnvCookie(): string {
+  return cleanRobloxCookie(process.env.ROBLOSECURITY);
+}
+
+export function resolveRequestCookie(
+  httpOnlyCookieValue: string | undefined,
+  headerValue?: string | null
+): string {
+  const fromCookie = cleanRobloxCookie(httpOnlyCookieValue);
+  if (fromCookie) return fromCookie;
+  const fromHeader = cleanRobloxCookie(headerValue);
+  if (fromHeader) return fromHeader;
   return getEnvCookie();
+}
+
+interface RobloxAuthUserPayload {
+  id?: number;
+  name?: string;
+  displayName?: string;
+}
+
+export async function verifyRobloxSession(cookie: string): Promise<AuthenticatedRobloxUser | null> {
+  const cleaned = cleanRobloxCookie(cookie);
+  if (!cleaned) return null;
+
+  const digest = crypto.createHash("sha256").update(cleaned).digest("hex").slice(0, 24);
+  const cacheKey = `auth-user:${digest}`;
+  const cached = getCached<AuthenticatedRobloxUser>(cacheKey);
+  if (cached) return cached;
+
+  const res = await robloxFetch<RobloxAuthUserPayload>(
+    "https://users.roblox.com/v1/users/authenticated",
+    { cookie: cleaned }
+  );
+  if (!res.ok || !res.data?.id) {
+    return null;
+  }
+
+  const id = res.data.id;
+  const headshotMap = await batchFetchThumbnails([id], {
+    type: "AvatarHeadShot",
+    size: "150x150",
+    maxRetries: 2,
+  });
+
+  const user: AuthenticatedRobloxUser = {
+    id,
+    username: res.data.name || "",
+    displayName: res.data.displayName || res.data.name || `User ${id}`,
+    avatarUrl: headshotMap.get(id)?.imageUrl || null,
+  };
+
+  setCached(cacheKey, user, 60 * 1000);
+  return user;
 }
 
 function getCached<T>(key: string): T | null {
@@ -444,7 +497,7 @@ export async function getUserFriends(params: {
 
   if (!cookie) {
     throw new RobloxApiError(
-      "Roblox requires an authenticated .ROBLOSECURITY session cookie for friends.roblox.com list endpoints. Click 'Session Cookie' in the top bar to supply yours locally (kept in sessionStorage only).",
+      "Connect your Roblox account in the top bar to browse friend lists.",
       401,
       "MISSING_COOKIE"
     );
@@ -724,7 +777,7 @@ interface Roblox3DManifestJson {
 export async function getAvatar3D(userId: number, cookie: string): Promise<Avatar3DManifestResponse> {
   if (!cookie) {
     throw new RobloxApiError(
-      "Roblox requires your .ROBLOSECURITY session cookie to fetch 3D avatar meshes. Add it in Settings to enable 3D view.",
+      "Connect your Roblox account in the top bar to enable interactive 3D avatars.",
       401,
       "MISSING_COOKIE"
     );

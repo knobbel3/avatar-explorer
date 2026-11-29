@@ -2,11 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AuthSessionResponse,
   AvatarSize,
   AvatarUser,
   FriendsMode,
   FriendsPageResponse,
-  HealthResponse,
   SavedAvatar,
   SearchUsersResponse,
   ThumbnailType,
@@ -70,11 +70,19 @@ function dedupeUsers(items: AvatarUser[]): AvatarUser[] {
   return out;
 }
 
+const INITIAL_AUTH_SESSION: AuthSessionResponse = {
+  status: "none",
+  source: null,
+  user: null,
+  hasEnvCookie: false,
+};
+
 export function AvatarExplorer() {
   const [hydrated, setHydrated] = useState(false);
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_PREFS);
-  const [cookie, setCookie] = useState("");
-  const [hasEnvCookie, setHasEnvCookie] = useState(false);
+  const [authSession, setAuthSession] = useState<AuthSessionResponse>(INITIAL_AUTH_SESSION);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authNonce, setAuthNonce] = useState(0);
 
   const [searchInput, setSearchInput] = useState("");
   const [filterText, setFilterText] = useState("");
@@ -93,6 +101,7 @@ export function AvatarExplorer() {
 
   const [quickLookUser, setQuickLookUser] = useState<AvatarUser | null>(null);
   const [savedOpen, setSavedOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -105,6 +114,9 @@ export function AvatarExplorer() {
 
   const branchesRef = useRef<WorkspaceBranch[]>(branches);
   branchesRef.current = branches;
+
+  const authSessionRef = useRef<AuthSessionResponse>(authSession);
+  authSessionRef.current = authSession;
 
   const thumbType: ThumbnailType = prefs.thumbSize === "150x150" ? "AvatarHeadShot" : "Avatar";
   const activeBranch = useMemo(
@@ -182,22 +194,28 @@ export function AvatarExplorer() {
     [persistSeen]
   );
 
-  const apiFetch = useCallback(
-    async <T,>(url: string, overrideCookie?: string): Promise<T> => {
-      const headers: Record<string, string> = {};
-      const activeCookie = overrideCookie !== undefined ? overrideCookie : cookie;
-      if (activeCookie) {
-        headers["x-roblox-cookie"] = activeCookie;
-      }
-      const res = await fetch(url, { headers });
-      const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-      if (!res.ok) {
-        throw new ClientApiError(data.error || `HTTP ${res.status}`, res.status, data.code);
-      }
-      return data as T;
-    },
-    [cookie]
-  );
+  const apiFetch = useCallback(async <T,>(url: string): Promise<T> => {
+    const res = await fetch(url);
+    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+    if (!res.ok) {
+      throw new ClientApiError(data.error || `HTTP ${res.status}`, res.status, data.code);
+    }
+    return data as T;
+  }, []);
+
+  const refreshAuthSession = useCallback(async (): Promise<AuthSessionResponse> => {
+    setAuthChecking(true);
+    try {
+      const res = await fetch("/api/auth/session", { cache: "no-store" });
+      const data = (await res.json()) as AuthSessionResponse;
+      setAuthSession(data);
+      return data;
+    } catch {
+      return authSessionRef.current;
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
 
   const buildFriendsUrl = useCallback(
     (userId: number, cursor: string, mode: FriendsMode = "paged", size: AvatarSize = prefs.thumbSize) => {
@@ -218,7 +236,7 @@ export function AvatarExplorer() {
     (
       userId: number,
       cursor: string,
-      opts?: { mode?: FriendsMode; size?: AvatarSize; overrideCookie?: string }
+      opts?: { mode?: FriendsMode; size?: AvatarSize }
     ): Promise<FriendsPageResponse> => {
       const mode = opts?.mode ?? "paged";
       const size = opts?.size ?? prefs.thumbSize;
@@ -226,7 +244,7 @@ export function AvatarExplorer() {
       const cached = pagePrefetchRef.current.get(url);
       if (cached) return cached;
 
-      const promise = apiFetch<FriendsPageResponse>(url, opts?.overrideCookie).catch((err) => {
+      const promise = apiFetch<FriendsPageResponse>(url).catch((err) => {
         pagePrefetchRef.current.delete(url);
         throw err;
       });
@@ -251,10 +269,9 @@ export function AvatarExplorer() {
 
   // Quietly prefetch queued branch's first 50 friends
   const prefetchQueuedBranch = useCallback(
-    async (userId: number, overrideCookie?: string) => {
+    async (userId: number) => {
       if (activePrefetchCountRef.current >= 2) return;
-      const effectiveCookie = overrideCookie !== undefined ? overrideCookie : cookie;
-      if (!effectiveCookie && !hasEnvCookie) return;
+      if (authSessionRef.current.status !== "authenticated") return;
 
       activePrefetchCountRef.current += 1;
       setBranches((prev) =>
@@ -264,7 +281,7 @@ export function AvatarExplorer() {
       );
 
       try {
-        const data = await fetchFriendsCached(userId, "", { overrideCookie });
+        const data = await fetchFriendsCached(userId, "");
         const deduped = dedupeUsers(data.friends || []);
         warmImages(deduped);
         setBranches((prev) =>
@@ -288,14 +305,14 @@ export function AvatarExplorer() {
         activePrefetchCountRef.current -= 1;
       }
     },
-    [cookie, fetchFriendsCached, hasEnvCookie]
+    [fetchFriendsCached]
   );
 
   // Load initial page for active branch (and prefetch page 2)
   const loadBranchInitial = useCallback(
     async (
       userId: number,
-      opts?: { size?: AvatarSize; overrideCookie?: string; forceReload?: boolean }
+      opts?: { size?: AvatarSize; forceReload?: boolean }
     ) => {
       setErrorText("");
       const existing = branchesRef.current.find((b) => b.user.id === userId);
@@ -354,12 +371,13 @@ export function AvatarExplorer() {
         setBranches((prev) =>
           prev.map((b) => (b.user.id === userId ? { ...b, status: "error" } : b))
         );
-        if (err instanceof ClientApiError && err.code === "MISSING_COOKIE") {
-          setSettingsOpen(true);
+        if (err instanceof ClientApiError && (err.code === "MISSING_COOKIE" || err.status === 401 || err.status === 403)) {
+          setAccountOpen(true);
+          refreshAuthSession();
         }
       }
     },
-    [fetchFriendsCached, recordSeenUsers]
+    [fetchFriendsCached, recordSeenUsers, refreshAuthSession]
   );
 
   // Save current scroll position before switching branches
@@ -381,7 +399,7 @@ export function AvatarExplorer() {
 
   // Jump immediately into a user's friend branch
   const jumpToBranch = useCallback(
-    async (user: AvatarUser, opts?: { viaUsername?: string; overrideCookie?: string; size?: AvatarSize }) => {
+    async (user: AvatarUser, opts?: { viaUsername?: string; size?: AvatarSize }) => {
       saveCurrentScroll();
       setFilterText("");
       setViewMode("friends");
@@ -547,7 +565,7 @@ export function AvatarExplorer() {
 
   // Omnibox search
   const runSearch = useCallback(
-    async (rawQuery: string, size = prefs.thumbSize, overrideCookie?: string) => {
+    async (rawQuery: string, size = prefs.thumbSize) => {
       const q = rawQuery.trim();
       if (!q) return;
       setErrorText("");
@@ -555,14 +573,13 @@ export function AvatarExplorer() {
 
       try {
         const data = await apiFetch<SearchUsersResponse>(
-          `/api/users/search?q=${encodeURIComponent(q)}&size=${encodeURIComponent(size)}`,
-          overrideCookie
+          `/api/users/search?q=${encodeURIComponent(q)}&size=${encodeURIComponent(size)}`
         );
         const users = dedupeUsers(data.users || []);
 
         if (users.length === 1 && (/^\d+$/.test(q) || /roblox\.com\/users\/\d+/i.test(q))) {
           setSearchLoading(false);
-          await jumpToBranch(users[0], { overrideCookie, size });
+          await jumpToBranch(users[0], { size });
           return;
         }
 
@@ -581,7 +598,7 @@ export function AvatarExplorer() {
     [apiFetch, jumpToBranch, prefs.thumbSize, saveCurrentScroll, syncUrlUser]
   );
 
-  // Hydrate persistent state + URL ?user= param on mount
+  // Hydrate persistent state, migrate any legacy client cookie to HttpOnly, and restore ?user=
   useEffect(() => {
     let loadedPrefs = DEFAULT_PREFS;
     try {
@@ -593,11 +610,6 @@ export function AvatarExplorer() {
     } catch {
       // ignore
     }
-
-    const storedCookie = loadedPrefs.cookieSessionOnly
-      ? sessionStorage.getItem("roblox_cookie") || ""
-      : localStorage.getItem("roblox_cookie") || sessionStorage.getItem("roblox_cookie") || "";
-    if (storedCookie) setCookie(storedCookie);
 
     try {
       const rawSaved = localStorage.getItem("roblox_saved_avatars");
@@ -654,25 +666,50 @@ export function AvatarExplorer() {
     setBranches(restoredBranches);
     setHydrated(true);
 
-    fetch("/api/health")
-      .then((r) => r.json() as Promise<HealthResponse>)
-      .then((h) => setHasEnvCookie(Boolean(h.hasEnvCookie)))
-      .catch(() => {});
+    const legacyCookie =
+      localStorage.getItem("roblox_cookie") || sessionStorage.getItem("roblox_cookie") || "";
+    if (legacyCookie) {
+      localStorage.removeItem("roblox_cookie");
+      sessionStorage.removeItem("roblox_cookie");
+    }
 
     const urlUserParam = new URLSearchParams(window.location.search).get("user");
     const targetId = urlUserParam && /^\d+$/.test(urlUserParam) ? Number(urlUserParam) : restoredActiveId;
 
-    if (targetId && targetId > 0) {
-      const found = restoredBranches.find((b) => b.user.id === targetId);
-      const seedUser: AvatarUser = found?.user || {
-        id: targetId,
-        username: "",
-        displayName: `User ${targetId}`,
-        hasVerifiedBadge: false,
-        avatarUrl: null,
-      };
-      jumpToBranch(seedUser, { overrideCookie: storedCookie, size: loadedPrefs.thumbSize });
-    }
+    (async () => {
+      let currentSession = await refreshAuthSession();
+      if (legacyCookie && currentSession.status === "none") {
+        try {
+          const res = await fetch("/api/auth/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              cookie: legacyCookie,
+              sessionOnly: loadedPrefs.cookieSessionOnly,
+            }),
+          });
+          if (res.ok) {
+            const migrated = (await res.json()) as AuthSessionResponse;
+            setAuthSession(migrated);
+            currentSession = migrated;
+          }
+        } catch {
+          // ignore migration error
+        }
+      }
+
+      if (targetId && targetId > 0) {
+        const found = restoredBranches.find((b) => b.user.id === targetId);
+        const seedUser: AvatarUser = found?.user || {
+          id: targetId,
+          username: "",
+          displayName: `User ${targetId}`,
+          hasVerifiedBadge: false,
+          avatarUrl: null,
+        };
+        jumpToBranch(seedUser, { size: loadedPrefs.thumbSize });
+      }
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -811,6 +848,7 @@ export function AvatarExplorer() {
       if (e.key === "Escape") {
         setQuickLookUser(null);
         setSavedOpen(false);
+        setAccountOpen(false);
         setSettingsOpen(false);
         return;
       }
@@ -841,34 +879,28 @@ export function AvatarExplorer() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [displayedUsers, prefs.sidebarOpen, quickLookIndex, quickLookUser, updatePrefs]);
 
-  const handleSaveCookie = (val: string, sessionOnly: boolean) => {
-    setCookie(val);
+  const handleAuthVerified = (nextSession: AuthSessionResponse, sessionOnly: boolean) => {
+    setAuthSession(nextSession);
+    setAuthNonce((n) => n + 1);
     updatePrefs({ cookieSessionOnly: sessionOnly });
-    if (sessionOnly) {
-      localStorage.removeItem("roblox_cookie");
-      if (val) sessionStorage.setItem("roblox_cookie", val);
-      else sessionStorage.removeItem("roblox_cookie");
-    } else {
-      sessionStorage.removeItem("roblox_cookie");
-      if (val) localStorage.setItem("roblox_cookie", val);
-      else localStorage.removeItem("roblox_cookie");
-    }
     pagePrefetchRef.current.clear();
-    setSettingsOpen(false);
+    setAccountOpen(false);
     setErrorText("");
-    pushToast(val ? "Session cookie saved" : "Cookie cleared", "success");
+    pushToast(
+      nextSession.user ? `Signed in as @${nextSession.user.username}` : "Roblox account connected",
+      "success"
+    );
 
     if (viewMode === "friends" && activeBranch) {
-      loadBranchInitial(activeBranch.user.id, { overrideCookie: val, forceReload: true });
+      loadBranchInitial(activeBranch.user.id, { forceReload: true });
     }
   };
 
-  const handleClearCookie = () => {
-    setCookie("");
-    localStorage.removeItem("roblox_cookie");
-    sessionStorage.removeItem("roblox_cookie");
+  const handleAuthDisconnected = (nextSession: AuthSessionResponse) => {
+    setAuthSession(nextSession);
+    setAuthNonce((n) => n + 1);
     pagePrefetchRef.current.clear();
-    pushToast("Cookie cleared");
+    pushToast("Disconnected Roblox session");
   };
 
   const handlePrefsPatch = (patch: Partial<UserPreferences>) => {
@@ -893,20 +925,29 @@ export function AvatarExplorer() {
       <TopBar
         searchInput={searchInput}
         savedCount={savedMap.size}
-        cookieActive={Boolean(cookie || hasEnvCookie)}
-        cookie={cookie}
-        hasEnvCookie={hasEnvCookie}
+        authSession={authSession}
+        authChecking={authChecking}
         prefs={prefs}
+        accountOpen={accountOpen}
         settingsOpen={settingsOpen}
         onSearchInputChange={setSearchInput}
         onSubmitSearch={() => runSearch(searchInput)}
         onToggleSidebar={() => updatePrefs({ sidebarOpen: !prefs.sidebarOpen })}
         onOpenSaved={() => setSavedOpen(true)}
-        onToggleSettings={() => setSettingsOpen((v) => !v)}
+        onToggleAccount={() => {
+          setSettingsOpen(false);
+          setAccountOpen((v) => !v);
+        }}
+        onCloseAccount={() => setAccountOpen(false)}
+        onToggleSettings={() => {
+          setAccountOpen(false);
+          setSettingsOpen((v) => !v);
+        }}
         onCloseSettings={() => setSettingsOpen(false)}
         onUpdatePrefs={handlePrefsPatch}
-        onSaveCookie={handleSaveCookie}
-        onClearCookie={handleClearCookie}
+        onAuthVerified={handleAuthVerified}
+        onAuthDisconnected={handleAuthDisconnected}
+        onExploreSelf={(u) => jumpToBranch(u)}
       />
 
       <div className="shell-body">
@@ -957,9 +998,9 @@ export function AvatarExplorer() {
               <button
                 type="button"
                 className="pill-btn"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => setAccountOpen(true)}
               >
-                Open Settings
+                Connect Account
               </button>
             </div>
           )}
@@ -1067,7 +1108,7 @@ export function AvatarExplorer() {
 
       <QuickLookModal
         user={quickLookUser}
-        cookie={cookie}
+        authNonce={authNonce}
         hasPrev={quickLookIndex > 0}
         hasNext={quickLookIndex >= 0 && quickLookIndex < displayedUsers.length - 1}
         isSaved={quickLookUser ? savedMap.has(quickLookUser.id) : false}
@@ -1085,9 +1126,9 @@ export function AvatarExplorer() {
         onQueueBranch={queueBranch}
         onJumpBranch={(u) => jumpToBranch(u)}
         onCopyText={copyText}
-        onOpenSettings={() => {
+        onOpenAccount={() => {
           setQuickLookUser(null);
-          setSettingsOpen(true);
+          setAccountOpen(true);
         }}
       />
 
