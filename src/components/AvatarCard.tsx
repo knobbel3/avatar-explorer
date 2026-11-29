@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, Copy, Heart, Plus } from "lucide-react";
+import { ArrowRight, Check, Copy, Heart, Plus } from "lucide-react";
 import type { AvatarUser } from "@/lib/types";
 
 interface AvatarCardProps {
@@ -78,21 +78,21 @@ export function AvatarCard({
           <div className="scrim-actions" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
-              className="scrim-btn"
-              title="Queue friends into sidebar (or middle-click card)"
+              className={`scrim-btn queue-btn${isQueued ? " queued" : ""}`}
+              title={isQueued ? "Already in sidebar queue" : "Queue friends into sidebar (or middle-click card)"}
               onClick={() => onQueueBranch(user)}
             >
-              <Plus size={13} />
-              <span>{isQueued ? "Queued" : "Queue"}</span>
+              {isQueued ? <Check size={13} /> : <Plus size={13} />}
+              <span className="scrim-btn-label">{isQueued ? "Queued" : "Queue"}</span>
             </button>
 
             <button
               type="button"
-              className="scrim-btn accent"
+              className="scrim-btn accent friends-btn"
               title="Explore their friends now"
               onClick={() => onJumpBranch(user)}
             >
-              <span>Friends</span>
+              <span className="scrim-btn-label">Friends</span>
               <ArrowRight size={13} />
             </button>
 
