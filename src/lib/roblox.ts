@@ -375,13 +375,43 @@ interface RobloxUserPayload {
   errors?: Array<{ message?: string }>;
 }
 
-export async function searchUsers(query: string, size: AvatarSize): Promise<SearchUsersResponse> {
+interface OmniSearchUserItem {
+  contentId?: number;
+  username?: string;
+  displayName?: string;
+  hasVerifiedBadge?: boolean;
+}
+
+interface OmniSearchResponse {
+  searchResults?: Array<{
+    contentGroupType?: string;
+    contents?: OmniSearchUserItem[];
+  }>;
+  errors?: Array<{ message?: string }>;
+}
+
+interface UsernameLookupResponse {
+  data?: Array<{
+    requestedUsername?: string;
+    hasVerifiedBadge?: boolean;
+    id: number;
+    name: string;
+    displayName: string;
+  }>;
+}
+
+export async function searchUsers(
+  query: string,
+  size: AvatarSize,
+  cookie = ""
+): Promise<SearchUsersResponse> {
   const q = query.trim();
   if (!q) {
     throw new RobloxApiError("Missing search query 'q'", 400);
   }
 
-  const cacheKey = `search:${size}:${q.toLowerCase()}`;
+  const thumbType: ThumbnailType = size === "150x150" ? "AvatarHeadShot" : "Avatar";
+  const cacheKey = `search-v2:${thumbType}:${size}:${q.toLowerCase()}`;
   const cached = getCached<SearchUsersResponse>(cacheKey);
   if (cached) return cached;
 
@@ -393,7 +423,7 @@ export async function searchUsers(query: string, size: AvatarSize): Promise<Sear
     const [userRes, countRes, thumbMap] = await Promise.all([
       robloxFetch<RobloxUserPayload>(`https://users.roblox.com/v1/users/${directId}`),
       robloxFetch<{ count?: number }>(`https://friends.roblox.com/v1/users/${directId}/friends/count`),
-      batchFetchThumbnails([numericId], { type: "Avatar", size }),
+      batchFetchThumbnails([numericId], { type: thumbType, size }),
     ]);
 
     if (!userRes.ok || !userRes.data) {
@@ -424,30 +454,129 @@ export async function searchUsers(query: string, size: AvatarSize): Promise<Sear
     return payload;
   }
 
-  const searchRes = await robloxFetch<{ data?: RobloxUserPayload[]; errors?: Array<{ message?: string }> }>(
-    `https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(q)}&limit=25`
-  );
-  if (!searchRes.ok || !searchRes.data) {
+  const cleanKeyword = q.replace(/^@+/, "").trim();
+  if (!cleanKeyword) {
+    throw new RobloxApiError("Missing search query 'q'", 400);
+  }
+
+  const canExactLookup = /^[A-Za-z0-9_]{3,20}$/.test(cleanKeyword);
+  const sessionId = crypto.randomUUID();
+  const omniUrl = `https://apis.roblox.com/search-api/omni-search?searchQuery=${encodeURIComponent(
+    cleanKeyword
+  )}&sessionId=${encodeURIComponent(sessionId)}&pageType=all&verticalType=user`;
+
+  const [omniRes, exactRes] = await Promise.all([
+    robloxFetch<OmniSearchResponse>(omniUrl, { cookie }),
+    canExactLookup
+      ? robloxFetch<UsernameLookupResponse>("https://users.roblox.com/v1/usernames/users", {
+          method: "POST",
+          body: { usernames: [cleanKeyword], excludeBannedUsers: false },
+          cookie,
+        })
+      : Promise.resolve<FetchResult<UsernameLookupResponse>>({ ok: false, status: 0, data: null }),
+  ]);
+
+  const merged: Array<{
+    id: number;
+    username: string;
+    displayName: string;
+    hasVerifiedBadge: boolean;
+  }> = [];
+  const seen = new Set<number>();
+
+  const pushCandidate = (u: {
+    id: number;
+    username: string;
+    displayName: string;
+    hasVerifiedBadge: boolean;
+  }) => {
+    if (!Number.isFinite(u.id) || u.id <= 0 || seen.has(u.id)) return;
+    seen.add(u.id);
+    merged.push(u);
+  };
+
+  if (exactRes.ok && Array.isArray(exactRes.data?.data)) {
+    for (const u of exactRes.data.data) {
+      pushCandidate({
+        id: u.id,
+        username: u.name || "",
+        displayName: u.displayName || u.name || `User ${u.id}`,
+        hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
+      });
+    }
+  }
+
+  let searchSucceeded = false;
+  let lastErrorStatus = 502;
+  let lastErrorMessage = "";
+
+  if (omniRes.ok && omniRes.data) {
+    searchSucceeded = true;
+    const userGroup = (omniRes.data.searchResults || []).find(
+      (g) => g.contentGroupType === "User"
+    );
+    for (const item of userGroup?.contents || []) {
+      const id = Number(item.contentId);
+      if (!Number.isFinite(id) || id <= 0) continue;
+      pushCandidate({
+        id,
+        username: item.username || "",
+        displayName: item.displayName || item.username || `User ${id}`,
+        hasVerifiedBadge: Boolean(item.hasVerifiedBadge),
+      });
+    }
+  } else {
+    lastErrorStatus = omniRes.status || 502;
+    lastErrorMessage = omniRes.data?.errors?.[0]?.message || "";
+
+    // Fallback to legacy users search endpoint (forwarding auth cookie when present)
+    const legacyRes = await robloxFetch<{
+      data?: RobloxUserPayload[];
+      errors?: Array<{ message?: string }>;
+    }>(
+      `https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(cleanKeyword)}&limit=25`,
+      { cookie }
+    );
+    if (legacyRes.ok && legacyRes.data) {
+      searchSucceeded = true;
+      for (const u of legacyRes.data.data || []) {
+        pushCandidate({
+          id: u.id,
+          username: u.name || "",
+          displayName: u.displayName || u.name || `User ${u.id}`,
+          hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
+        });
+      }
+    } else {
+      lastErrorStatus = legacyRes.status || lastErrorStatus;
+      lastErrorMessage = legacyRes.data?.errors?.[0]?.message || lastErrorMessage;
+    }
+  }
+
+  if (!searchSucceeded && merged.length === 0) {
     throw new RobloxApiError(
-      searchRes.data?.errors?.[0]?.message || "Roblox user search failed",
-      searchRes.status || 502
+      lastErrorMessage ||
+        (lastErrorStatus === 429
+          ? "Roblox rate-limited user search. Try signing in or waiting a moment."
+          : `Roblox user search failed (HTTP ${lastErrorStatus})`),
+      lastErrorStatus
     );
   }
 
-  const rawUsers = (searchRes.data.data || []).filter((u) => Number.isFinite(u.id) && u.id > 0);
+  const topUsers = merged.slice(0, 25);
   const thumbMap = await batchFetchThumbnails(
-    rawUsers.map((u) => u.id),
-    { type: "Avatar", size }
+    topUsers.map((u) => u.id),
+    { type: thumbType, size }
   );
 
   const payload: SearchUsersResponse = {
-    users: rawUsers.map((u) => {
+    users: topUsers.map((u) => {
       const thumb = thumbMap.get(u.id);
       return {
         id: u.id,
-        username: u.name,
+        username: u.username,
         displayName: u.displayName,
-        hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
+        hasVerifiedBadge: u.hasVerifiedBadge,
         avatarUrl: thumb?.imageUrl || null,
         avatarState: thumb?.state || "Unavailable",
       };

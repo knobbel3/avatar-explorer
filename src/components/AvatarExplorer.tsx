@@ -106,6 +106,7 @@ export function AvatarExplorer() {
   const [authNonce, setAuthNonce] = useState(0);
 
   const [searchInput, setSearchInput] = useState("");
+  const [lastSearchQuery, setLastSearchQuery] = useState("");
   const [filterText, setFilterText] = useState("");
   const [viewMode, setViewMode] = useState<ViewMode>("empty");
   const [searchResults, setSearchResults] = useState<AvatarUser[]>([]);
@@ -663,11 +664,14 @@ export function AvatarExplorer() {
         }
 
         saveCurrentScroll();
+        setLastSearchQuery(q);
         setViewMode("search");
-        setActiveUserId(null);
         syncUrlState({ userId: null });
         setSearchResults(users);
         warmImages(users);
+        requestAnimationFrame(() => {
+          if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
+        });
       } catch (err) {
         setErrorText(err instanceof Error ? err.message : "Search failed");
       } finally {
@@ -1895,7 +1899,7 @@ export function AvatarExplorer() {
             </section>
           )}
 
-          {viewMode === "bookmarks" && (
+          {viewMode === "bookmarks" && !searchLoading && (
             <BookmarksView
               allItems={allBookmarkItems}
               filteredItems={filteredBookmarks}
@@ -1965,40 +1969,76 @@ export function AvatarExplorer() {
                 />
               )}
 
-              <section
-                className="avatar-wall"
-                style={{
-                  gridTemplateColumns: `repeat(auto-fill, minmax(${prefs.cardSize}px, 1fr))`,
-                }}
-              >
-                {(searchLoading || isInitialBranchLoading) &&
-                  Array.from({ length: 18 }).map((_, idx) => <AvatarSkeletonCard key={`sk-${idx}`} />)}
+              {viewMode === "search" && !searchLoading && (
+                <section className="context-strip">
+                  <div className="context-seed">
+                    <div className="context-names">
+                      <span className="context-display">
+                        Search results for &ldquo;{lastSearchQuery || searchInput}&rdquo;
+                      </span>
+                      <span className="context-count">
+                        {displayedUsers.length} player{displayedUsers.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+                  </div>
+                  {activeBranch && (
+                    <div className="context-tools">
+                      <button
+                        type="button"
+                        className="chip-btn"
+                        onClick={() => jumpToBranch(activeBranch.user)}
+                      >
+                        Back to @{activeBranch.user.username || activeBranch.user.id}
+                      </button>
+                    </div>
+                  )}
+                </section>
+              )}
 
-                {!searchLoading &&
-                  !isInitialBranchLoading &&
-                  displayedUsers.map((user) => (
-                    <AvatarCard
-                      key={user.id}
-                      user={user}
-                      wasSeen={viewMode === "friends" && seenBeforeCurrentSet.has(user.id)}
-                      isSaved={savedMap.has(user.id)}
-                      isQueued={queuedIdsSet.has(user.id)}
-                      alwaysShowNames={prefs.alwaysShowNames}
-                      onQuickLook={(u) => openQuickLook(u, false)}
-                      onToggleSave={toggleSaveUser}
-                      onQueueBranch={queueBranch}
-                      onJumpBranch={(u) => jumpToBranch(u)}
-                      onCopyUsername={(u) =>
-                        copyText(u.username || String(u.id), `@${u.username || u.id}`)
-                      }
-                    />
-                  ))}
+              {viewMode === "search" && !searchLoading && displayedUsers.length === 0 ? (
+                <section className="hero-empty">
+                  <h2>No Matching Players Found</h2>
+                  <p>
+                    No Roblox players matched &ldquo;{lastSearchQuery || searchInput}&rdquo;. Try a
+                    different username, display name, or numeric User ID.
+                  </p>
+                </section>
+              ) : (
+                <section
+                  className="avatar-wall"
+                  style={{
+                    gridTemplateColumns: `repeat(auto-fill, minmax(${prefs.cardSize}px, 1fr))`,
+                  }}
+                >
+                  {(searchLoading || isInitialBranchLoading) &&
+                    Array.from({ length: 18 }).map((_, idx) => <AvatarSkeletonCard key={`sk-${idx}`} />)}
 
-                {loadingMore &&
-                  Array.from({ length: 8 }).map((_, idx) => (
-                    <AvatarSkeletonCard key={`more-sk-${idx}`} />
-                  ))}
-              </section>
+                  {!searchLoading &&
+                    !isInitialBranchLoading &&
+                    displayedUsers.map((user) => (
+                      <AvatarCard
+                        key={user.id}
+                        user={user}
+                        wasSeen={viewMode === "friends" && seenBeforeCurrentSet.has(user.id)}
+                        isSaved={savedMap.has(user.id)}
+                        isQueued={queuedIdsSet.has(user.id)}
+                        alwaysShowNames={prefs.alwaysShowNames}
+                        onQuickLook={(u) => openQuickLook(u, false)}
+                        onToggleSave={toggleSaveUser}
+                        onQueueBranch={queueBranch}
+                        onJumpBranch={(u) => jumpToBranch(u)}
+                        onCopyUsername={(u) =>
+                          copyText(u.username || String(u.id), `@${u.username || u.id}`)
+                        }
+                      />
+                    ))}
+
+                  {loadingMore &&
+                    Array.from({ length: 8 }).map((_, idx) => (
+                      <AvatarSkeletonCard key={`more-sk-${idx}`} />
+                    ))}
+                </section>
+              )}
 
               {viewMode === "friends" && activeBranch && !isInitialBranchLoading && (
                 <div ref={sentinelRef} className="scroll-sentinel">
