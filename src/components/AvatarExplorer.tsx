@@ -121,6 +121,7 @@ export function AvatarExplorer() {
   const [includeTags, setIncludeTags] = useState<string[]>([]);
   const [excludeTags, setExcludeTags] = useState<string[]>([]);
   const [untaggedOnly, setUntaggedOnly] = useState(false);
+  const [pinnedTags, setPinnedTags] = useState<string[]>([]);
   const [refreshingBookmarks, setRefreshingBookmarks] = useState(false);
 
   const galleryPaneRef = useRef<HTMLDivElement | null>(null);
@@ -693,6 +694,26 @@ export function AvatarExplorer() {
     }
 
     try {
+      const rawPinned = localStorage.getItem("roblox_pinned_tags");
+      if (rawPinned) {
+        const parsed = JSON.parse(rawPinned) as unknown;
+        if (Array.isArray(parsed)) {
+          const clean = [
+            ...new Set(
+              parsed
+                .filter((t): t is string => typeof t === "string")
+                .map((t) => t.trim().replace(/^#+/, "").toLowerCase())
+                .filter(Boolean)
+            ),
+          ];
+          setPinnedTags(clean);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    try {
       const rawSeen = localStorage.getItem("roblox_seen_ids");
       if (rawSeen) {
         const parsed = JSON.parse(rawSeen) as number[];
@@ -1020,6 +1041,25 @@ export function AvatarExplorer() {
     );
   }, [removeBookmarksWithUndo]);
 
+  const persistPinnedTags = useCallback((next: string[]) => {
+    try {
+      localStorage.setItem("roblox_pinned_tags", JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const handleTogglePinTag = useCallback(
+    (tag: string) => {
+      setPinnedTags((prev) => {
+        const next = prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag];
+        persistPinnedTags(next);
+        return next;
+      });
+    },
+    [persistPinnedTags]
+  );
+
   const handleRenameTagGlobally = useCallback(
     (oldTag: string, rawNewTag: string) => {
       const newTag = rawNewTag.trim().replace(/^#+/, "").toLowerCase();
@@ -1049,33 +1089,83 @@ export function AvatarExplorer() {
           ? [...new Set(prev.map((t) => (t === oldTag ? newTag : t)))]
           : prev
       );
+      setPinnedTags((prev) => {
+        if (!prev.includes(oldTag)) return prev;
+        const updated = [...new Set(prev.map((t) => (t === oldTag ? newTag : t)))];
+        persistPinnedTags(updated);
+        return updated;
+      });
       pushToast(
         merged ? `Merged #${oldTag} into #${newTag}` : `Renamed #${oldTag} to #${newTag}`,
         "success"
       );
     },
-    [persistBookmarks, pushToast]
+    [persistBookmarks, persistPinnedTags, pushToast]
   );
 
   const handleDeleteTagGlobally = useCallback(
     (tag: string) => {
-      let touched = 0;
+      const affectedIds: number[] = [];
       const next = new Map(savedMapRef.current);
       for (const [id, item] of next) {
         const tags = item.tags || [];
         if (!tags.includes(tag)) continue;
-        touched += 1;
+        affectedIds.push(id);
         next.set(id, { ...item, tags: tags.filter((t) => t !== tag) });
       }
-      if (touched === 0) return;
+      if (affectedIds.length === 0) return;
+
+      const wasPinned = pinnedTags.includes(tag);
       savedMapRef.current = next;
       setSavedMap(next);
       persistBookmarks(next);
       setIncludeTags((prev) => prev.filter((t) => t !== tag));
       setExcludeTags((prev) => prev.filter((t) => t !== tag));
-      pushToast(`Deleted #${tag} from ${touched} bookmark${touched === 1 ? "" : "s"}`);
+      if (wasPinned) {
+        setPinnedTags((prev) => {
+          const updated = prev.filter((t) => t !== tag);
+          persistPinnedTags(updated);
+          return updated;
+        });
+      }
+
+      pushToast(
+        `Deleted #${tag} from ${affectedIds.length} bookmark${affectedIds.length === 1 ? "" : "s"}`,
+        "default",
+        {
+          label: "Undo",
+          onClick: () => {
+            const restored = new Map(savedMapRef.current);
+            let restoredCount = 0;
+            for (const id of affectedIds) {
+              const item = restored.get(id);
+              if (!item) continue;
+              const tags = item.tags || [];
+              if (!tags.includes(tag)) {
+                restored.set(id, { ...item, tags: [...tags, tag] });
+                restoredCount += 1;
+              }
+            }
+            savedMapRef.current = restored;
+            setSavedMap(restored);
+            persistBookmarks(restored);
+            if (wasPinned) {
+              setPinnedTags((prev) => {
+                if (prev.includes(tag)) return prev;
+                const updated = [...prev, tag];
+                persistPinnedTags(updated);
+                return updated;
+              });
+            }
+            pushToast(
+              `Restored #${tag} to ${restoredCount} bookmark${restoredCount === 1 ? "" : "s"}`,
+              "success"
+            );
+          },
+        }
+      );
     },
-    [persistBookmarks, pushToast]
+    [persistBookmarks, persistPinnedTags, pinnedTags, pushToast]
   );
 
   const handleBulkQueue = useCallback(
@@ -1238,52 +1328,6 @@ export function AvatarExplorer() {
     [excludeTags, includeTags]
   );
 
-  const handleOpenBookmarksRoot = useCallback(() => {
-    if (viewMode === "bookmarks") {
-      if (includeTags.length > 0 || excludeTags.length > 0 || untaggedOnly) {
-        setIncludeTags([]);
-        setExcludeTags([]);
-        setUntaggedOnly(false);
-        requestAnimationFrame(() => {
-          if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
-        });
-      }
-      return;
-    }
-    saveCurrentScroll();
-    setViewMode("bookmarks");
-    syncUrlState({ view: "bookmarks" });
-    requestAnimationFrame(() => {
-      if (galleryPaneRef.current) {
-        galleryPaneRef.current.scrollTop = bookmarksScrollRef.current;
-      }
-    });
-  }, [
-    excludeTags.length,
-    includeTags.length,
-    saveCurrentScroll,
-    syncUrlState,
-    untaggedOnly,
-    viewMode,
-  ]);
-
-  const handleSelectSidebarTag = useCallback(
-    (tag: string) => {
-      if (viewMode !== "bookmarks") {
-        saveCurrentScroll();
-        setViewMode("bookmarks");
-        syncUrlState({ view: "bookmarks" });
-      }
-      setIncludeTags([tag]);
-      setExcludeTags([]);
-      setUntaggedOnly(false);
-      requestAnimationFrame(() => {
-        if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
-      });
-    },
-    [saveCurrentScroll, syncUrlState, viewMode]
-  );
-
   const handleToggleBookmarksView = useCallback(() => {
     if (viewMode === "bookmarks") {
       saveCurrentScroll();
@@ -1321,7 +1365,49 @@ export function AvatarExplorer() {
     viewMode,
   ]);
 
+  const handleOpenBookmarksRoot = useCallback(() => {
+    if (viewMode === "bookmarks") {
+      if (includeTags.length > 0 || excludeTags.length > 0 || untaggedOnly) {
+        setIncludeTags([]);
+        setExcludeTags([]);
+        setUntaggedOnly(false);
+        requestAnimationFrame(() => {
+          if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
+        });
+        return;
+      }
+      handleToggleBookmarksView();
+      return;
+    }
+    handleToggleBookmarksView();
+  }, [
+    excludeTags.length,
+    handleToggleBookmarksView,
+    includeTags.length,
+    untaggedOnly,
+    viewMode,
+  ]);
+
+  const handleSelectSidebarTag = useCallback(
+    (tag: string) => {
+      if (viewMode !== "bookmarks") {
+        saveCurrentScroll();
+        setViewMode("bookmarks");
+        syncUrlState({ view: "bookmarks" });
+      }
+      setIncludeTags([tag]);
+      setExcludeTags([]);
+      setUntaggedOnly(false);
+      requestAnimationFrame(() => {
+        if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
+      });
+    },
+    [saveCurrentScroll, syncUrlState, viewMode]
+  );
+
   const allBookmarkItems = useMemo(() => [...savedMap.values()], [savedMap]);
+
+  const pinnedTagsSet = useMemo(() => new Set(pinnedTags), [pinnedTags]);
 
   const allBookmarkTags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1331,9 +1417,14 @@ export function AvatarExplorer() {
       }
     }
     return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([tag, count]) => ({ tag, count }));
-  }, [allBookmarkItems]);
+      .map(([tag, count]) => ({ tag, count, pinned: pinnedTagsSet.has(tag) }))
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) ||
+          b.count - a.count ||
+          a.tag.localeCompare(b.tag)
+      );
+  }, [allBookmarkItems, pinnedTagsSet]);
 
   const activeSingleTag =
     includeTags.length === 1 && excludeTags.length === 0 && !untaggedOnly
@@ -1591,6 +1682,7 @@ export function AvatarExplorer() {
           activeSingleTag={activeSingleTag}
           onOpenBookmarks={handleOpenBookmarksRoot}
           onSelectBookmarkTag={handleSelectSidebarTag}
+          onTogglePinTag={handleTogglePinTag}
           onSelectBranch={(userId) => {
             const target = branches.find((b) => b.user.id === userId);
             if (target) jumpToBranch(target.user);
@@ -1683,6 +1775,7 @@ export function AvatarExplorer() {
               onClearTagFilters={handleClearTagFilters}
               onRenameTagGlobally={handleRenameTagGlobally}
               onDeleteTagGlobally={handleDeleteTagGlobally}
+              onTogglePinTag={handleTogglePinTag}
               onToggleItemTag={handleToggleItemTag}
               onRefreshRenders={handleRefreshBookmarkRenders}
               onQuickLook={(u) => openQuickLook(u, false)}

@@ -255,7 +255,18 @@ export function QuickLookModal({
 
   const isBookmarked = Boolean(bookmark);
   const currentTags = bookmark?.tags || [];
-  const suggestedTags = existingTags.filter((t) => !currentTags.includes(t)).slice(0, 5);
+  const draftQuery = tagDraft.trim().replace(/^#+/, "").toLowerCase();
+  const availableTags = existingTags.filter((t) => !currentTags.includes(t));
+  const suggestedTags = draftQuery
+    ? availableTags
+        .filter((t) => t.includes(draftQuery))
+        .sort((a, b) => Number(b.startsWith(draftQuery)) - Number(a.startsWith(draftQuery)))
+        .slice(0, 8)
+    : availableTags.slice(0, 8);
+  const canCreateDraftTag =
+    Boolean(draftQuery) &&
+    !currentTags.includes(draftQuery) &&
+    !existingTags.includes(draftQuery);
   const cachedHd = getFreshHdUrl(user.id);
   const activeHdUrl = hdState && hdState.userId === user.id ? hdState.url : cachedHd;
   const fallbackUrl = bookmark?.avatarUrl || user.avatarUrl;
@@ -470,10 +481,13 @@ export function QuickLookModal({
                     type="text"
                     className="ql-tag-input"
                     value={tagDraft}
-                    placeholder="+ Add tag (Enter · T to focus)"
+                    placeholder="+ Add tag (Tab / Enter · T to focus)"
                     onChange={(e) => setTagDraft(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === ",") {
+                      if (e.key === "Tab" && draftQuery && suggestedTags.length > 0) {
+                        e.preventDefault();
+                        addTag(suggestedTags[0]);
+                      } else if (e.key === "Enter" || e.key === ",") {
                         e.preventDefault();
                         addTag(tagDraft);
                       } else if (e.key === "Backspace" && !tagDraft && currentTags.length > 0) {
@@ -483,18 +497,27 @@ export function QuickLookModal({
                   />
                 </div>
 
-                {suggestedTags.length > 0 && (
+                {(suggestedTags.length > 0 || canCreateDraftTag) && (
                   <div className="ql-tag-suggestions">
-                    {suggestedTags.map((t) => (
+                    {suggestedTags.map((t, idx) => (
                       <button
                         key={t}
                         type="button"
-                        className="tag-pill suggestion"
+                        className={`tag-pill suggestion ${draftQuery && idx === 0 ? "top-match" : ""}`}
                         onClick={() => addTag(t)}
                       >
                         +{t}
                       </button>
                     ))}
+                    {canCreateDraftTag && (
+                      <button
+                        type="button"
+                        className="tag-pill suggestion"
+                        onClick={() => addTag(draftQuery)}
+                      >
+                        + Create &ldquo;#{draftQuery}&rdquo;
+                      </button>
+                    )}
                   </div>
                 )}
 
