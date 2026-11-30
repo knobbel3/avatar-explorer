@@ -62,13 +62,11 @@ export interface SavedAvatar {
   displayName: string;
   avatarUrl: string | null;
   savedAt: number;
-  checked?: boolean;
   tags?: string[];
   note?: string;
 }
 
-export type BookmarkSort = "newest" | "oldest" | "az" | "unchecked";
-export type BookmarkStatusFilter = "all" | "unchecked" | "checked";
+export type BookmarkSort = "newest" | "oldest" | "az";
 
 export interface HealthResponse {
   ok: boolean;

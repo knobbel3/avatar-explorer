@@ -6,7 +6,6 @@ import type {
   AvatarSize,
   AvatarUser,
   BookmarkSort,
-  BookmarkStatusFilter,
   FriendsMode,
   FriendsPageResponse,
   SavedAvatar,
@@ -117,7 +116,6 @@ export function AvatarExplorer() {
 
   const [bookmarkSearch, setBookmarkSearch] = useState("");
   const [bookmarkSort, setBookmarkSort] = useState<BookmarkSort>("newest");
-  const [bookmarkStatusFilter, setBookmarkStatusFilter] = useState<BookmarkStatusFilter>("all");
   const [bookmarkTagFilter, setBookmarkTagFilter] = useState<string | null>(null);
   const [refreshingBookmarks, setRefreshingBookmarks] = useState(false);
 
@@ -797,7 +795,6 @@ export function AvatarExplorer() {
             displayName: user.displayName,
             avatarUrl: user.avatarUrl,
             savedAt: Date.now(),
-            checked: false,
             tags: [],
             note: "",
           });
@@ -811,7 +808,7 @@ export function AvatarExplorer() {
   );
 
   const updateBookmarkMeta = useCallback(
-    (user: AvatarUser, patch: { checked?: boolean; tags?: string[]; note?: string }) => {
+    (user: AvatarUser, patch: { tags?: string[]; note?: string }) => {
       setSavedMap((prev) => {
         const next = new Map(prev);
         const existing = next.get(user.id) || {
@@ -820,25 +817,10 @@ export function AvatarExplorer() {
           displayName: user.displayName,
           avatarUrl: user.avatarUrl,
           savedAt: Date.now(),
-          checked: false,
           tags: [],
           note: "",
         };
         next.set(user.id, { ...existing, ...patch });
-        persistBookmarks(next);
-        return next;
-      });
-    },
-    [persistBookmarks]
-  );
-
-  const toggleBookmarkChecked = useCallback(
-    (id: number) => {
-      setSavedMap((prev) => {
-        const existing = prev.get(id);
-        if (!existing) return prev;
-        const next = new Map(prev);
-        next.set(id, { ...existing, checked: !existing.checked });
         persistBookmarks(next);
         return next;
       });
@@ -864,26 +846,6 @@ export function AvatarExplorer() {
         return next;
       });
       pushToast(`Tagged ${ids.length} player${ids.length === 1 ? "" : "s"} with #${clean}`, "success");
-    },
-    [persistBookmarks, pushToast]
-  );
-
-  const handleBulkSetChecked = useCallback(
-    (ids: number[], checked: boolean) => {
-      if (ids.length === 0) return;
-      setSavedMap((prev) => {
-        const next = new Map(prev);
-        for (const id of ids) {
-          const item = next.get(id);
-          if (item) next.set(id, { ...item, checked });
-        }
-        persistBookmarks(next);
-        return next;
-      });
-      pushToast(
-        `${checked ? "Checked" : "Unchecked"} ${ids.length} player${ids.length === 1 ? "" : "s"}`,
-        "success"
-      );
     },
     [persistBookmarks, pushToast]
   );
@@ -1028,9 +990,11 @@ export function AvatarExplorer() {
   const filteredBookmarks = useMemo(() => {
     const q = bookmarkSearch.trim().toLowerCase();
     const list = allBookmarkItems.filter((item) => {
-      if (bookmarkStatusFilter === "checked" && !item.checked) return false;
-      if (bookmarkStatusFilter === "unchecked" && item.checked) return false;
-      if (bookmarkTagFilter && !(item.tags || []).includes(bookmarkTagFilter)) return false;
+      if (bookmarkTagFilter === "__untagged__") {
+        if (item.tags && item.tags.length > 0) return false;
+      } else if (bookmarkTagFilter && !(item.tags || []).includes(bookmarkTagFilter)) {
+        return false;
+      }
       if (q) {
         const hay = `${item.displayName} ${item.username} ${item.id} ${(item.tags || []).join(" ")} ${item.note || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1043,15 +1007,11 @@ export function AvatarExplorer() {
       if (bookmarkSort === "az") {
         return (a.displayName || a.username).localeCompare(b.displayName || b.username);
       }
-      if (bookmarkSort === "unchecked") {
-        const diff = Number(Boolean(a.checked)) - Number(Boolean(b.checked));
-        if (diff !== 0) return diff;
-      }
       return (b.savedAt || 0) - (a.savedAt || 0);
     });
 
     return list;
-  }, [allBookmarkItems, bookmarkSearch, bookmarkSort, bookmarkStatusFilter, bookmarkTagFilter]);
+  }, [allBookmarkItems, bookmarkSearch, bookmarkSort, bookmarkTagFilter]);
 
   const handleCloseBranch = useCallback(
     (userId: number) => {
@@ -1351,7 +1311,6 @@ export function AvatarExplorer() {
               allTags={allBookmarkTags}
               searchQuery={bookmarkSearch}
               sortBy={bookmarkSort}
-              statusFilter={bookmarkStatusFilter}
               activeTag={bookmarkTagFilter}
               cardSize={prefs.cardSize}
               alwaysShowNames={prefs.alwaysShowNames}
@@ -1367,11 +1326,9 @@ export function AvatarExplorer() {
               onReturnToBranch={handleToggleBookmarksView}
               onSearchChange={setBookmarkSearch}
               onSortChange={setBookmarkSort}
-              onStatusFilterChange={setBookmarkStatusFilter}
               onTagFilterChange={setBookmarkTagFilter}
               onRefreshRenders={handleRefreshBookmarkRenders}
               onQuickLook={setQuickLookUser}
-              onToggleChecked={toggleBookmarkChecked}
               onQueueBranch={queueBranch}
               onJumpBranch={(u) => jumpToBranch(u)}
               onCopyText={copyText}
@@ -1391,7 +1348,6 @@ export function AvatarExplorer() {
                 pushToast("Cleared all bookmarks");
               }}
               onBulkAddTag={handleBulkAddTag}
-              onBulkSetChecked={handleBulkSetChecked}
               onBulkQueue={handleBulkQueue}
               onBulkRemove={handleBulkRemove}
             />

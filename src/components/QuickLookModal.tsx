@@ -5,12 +5,10 @@ import {
   ArrowRight,
   Bookmark,
   Box,
-  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  Circle,
   Copy,
   ExternalLink,
   Image as ImageIcon,
@@ -36,7 +34,7 @@ interface QuickLookModalProps {
   onToggleBookmark: (user: AvatarUser) => void;
   onUpdateBookmarkMeta: (
     user: AvatarUser,
-    patch: { checked?: boolean; tags?: string[]; note?: string }
+    patch: { tags?: string[]; note?: string }
   ) => void;
   onQueueBranch: (user: AvatarUser) => void;
   onJumpBranch: (user: AvatarUser) => void;
@@ -310,19 +308,8 @@ export function QuickLookModal({
                 <div className="ql-meta-header">
                   <span className="popover-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                     <Tag size={11} />
-                    <span>Bookmark Tags & Note</span>
+                    <span>Tags & Note</span>
                   </span>
-
-                  <button
-                    type="button"
-                    className={`chip-btn ${bookmark?.checked ? "checked-pill" : ""}`}
-                    onClick={() =>
-                      onUpdateBookmarkMeta(userWithBestThumb, { checked: !bookmark?.checked })
-                    }
-                  >
-                    {bookmark?.checked ? <CheckCircle2 size={12} /> : <Circle size={12} />}
-                    <span>{bookmark?.checked ? "Checked in-game" : "Mark checked"}</span>
-                  </button>
                 </div>
 
                 <div className="ql-tags-wrap">

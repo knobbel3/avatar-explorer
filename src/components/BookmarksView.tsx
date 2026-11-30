@@ -5,9 +5,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
-  CheckCircle2,
   CheckSquare,
-  Circle,
   Copy,
   Filter,
   Loader2,
@@ -19,12 +17,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type {
-  AvatarUser,
-  BookmarkSort,
-  BookmarkStatusFilter,
-  SavedAvatar,
-} from "@/lib/types";
+import type { AvatarUser, BookmarkSort, SavedAvatar } from "@/lib/types";
 
 interface BookmarksViewProps {
   allItems: SavedAvatar[];
@@ -32,7 +25,6 @@ interface BookmarksViewProps {
   allTags: Array<{ tag: string; count: number }>;
   searchQuery: string;
   sortBy: BookmarkSort;
-  statusFilter: BookmarkStatusFilter;
   activeTag: string | null;
   cardSize: number;
   alwaysShowNames: boolean;
@@ -42,18 +34,15 @@ interface BookmarksViewProps {
   onReturnToBranch: () => void;
   onSearchChange: (val: string) => void;
   onSortChange: (val: BookmarkSort) => void;
-  onStatusFilterChange: (val: BookmarkStatusFilter) => void;
   onTagFilterChange: (tag: string | null) => void;
   onRefreshRenders: () => void;
   onQuickLook: (user: AvatarUser) => void;
-  onToggleChecked: (id: number) => void;
   onQueueBranch: (user: AvatarUser) => void;
   onJumpBranch: (user: AvatarUser) => void;
   onCopyText: (text: string, label: string) => void;
   onRemove: (id: number) => void;
   onClearAll: () => void;
   onBulkAddTag: (ids: number[], tag: string) => void;
-  onBulkSetChecked: (ids: number[], checked: boolean) => void;
   onBulkQueue: (users: AvatarUser[]) => void;
   onBulkRemove: (ids: number[]) => void;
 }
@@ -74,7 +63,6 @@ export function BookmarksView({
   allTags,
   searchQuery,
   sortBy,
-  statusFilter,
   activeTag,
   cardSize,
   alwaysShowNames,
@@ -84,18 +72,15 @@ export function BookmarksView({
   onReturnToBranch,
   onSearchChange,
   onSortChange,
-  onStatusFilterChange,
   onTagFilterChange,
   onRefreshRenders,
   onQuickLook,
-  onToggleChecked,
   onQueueBranch,
   onJumpBranch,
   onCopyText,
   onRemove,
   onClearAll,
   onBulkAddTag,
-  onBulkSetChecked,
   onBulkQueue,
   onBulkRemove,
 }: BookmarksViewProps) {
@@ -125,8 +110,7 @@ export function BookmarksView({
     return () => clearTimeout(t);
   }, [confirmClear]);
 
-  const checkedCount = allItems.filter((i) => i.checked).length;
-  const uncheckedCount = allItems.length - checkedCount;
+  const untaggedCount = allItems.filter((i) => !i.tags || i.tags.length === 0).length;
   const selectedList = allItems.filter((i) => selectedIds.has(i.id));
   const selectedIdArray = selectedList.map((i) => i.id);
 
@@ -226,7 +210,6 @@ export function BookmarksView({
             >
               <option value="newest">Newest first</option>
               <option value="oldest">Oldest first</option>
-              <option value="unchecked">To check first</option>
               <option value="az">Name A–Z</option>
             </select>
 
@@ -289,58 +272,42 @@ export function BookmarksView({
           </div>
         </div>
 
-        {allItems.length > 0 && (
+        {allItems.length > 0 && allTags.length > 0 && (
           <div className="bookmarks-filter-row">
-            <div className="status-pills">
+            <div className="tag-filter-strip">
+              <Tag size={12} color="var(--muted)" style={{ flexShrink: 0 }} />
               <button
                 type="button"
-                className={`chip-btn ${statusFilter === "all" ? "active" : ""}`}
-                onClick={() => onStatusFilterChange("all")}
+                className={`tag-pill ${activeTag === null ? "active" : ""}`}
+                onClick={() => onTagFilterChange(null)}
               >
-                All ({allItems.length})
+                <span>All</span>
+                <span className="tag-pill-count">{allItems.length}</span>
               </button>
-              <button
-                type="button"
-                className={`chip-btn ${statusFilter === "unchecked" ? "active" : ""}`}
-                onClick={() => onStatusFilterChange("unchecked")}
-              >
-                To Check ({uncheckedCount})
-              </button>
-              <button
-                type="button"
-                className={`chip-btn ${statusFilter === "checked" ? "active" : ""}`}
-                onClick={() => onStatusFilterChange("checked")}
-              >
-                Checked ({checkedCount})
-              </button>
+              {allTags.map(({ tag, count }) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`tag-pill ${activeTag === tag ? "active" : ""}`}
+                  onClick={() => onTagFilterChange(activeTag === tag ? null : tag)}
+                >
+                  <span>#{tag}</span>
+                  <span className="tag-pill-count">{count}</span>
+                </button>
+              ))}
+              {untaggedCount > 0 && (
+                <button
+                  type="button"
+                  className={`tag-pill ${activeTag === "__untagged__" ? "active" : ""}`}
+                  onClick={() =>
+                    onTagFilterChange(activeTag === "__untagged__" ? null : "__untagged__")
+                  }
+                >
+                  <span>Untagged</span>
+                  <span className="tag-pill-count">{untaggedCount}</span>
+                </button>
+              )}
             </div>
-
-            {allTags.length > 0 && (
-              <div className="tag-filter-strip">
-                <Tag size={12} color="var(--muted)" style={{ flexShrink: 0 }} />
-                {allTags.map(({ tag, count }) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={`tag-pill ${activeTag === tag ? "active" : ""}`}
-                    onClick={() => onTagFilterChange(activeTag === tag ? null : tag)}
-                  >
-                    <span>#{tag}</span>
-                    <span className="tag-pill-count">{count}</span>
-                  </button>
-                ))}
-                {activeTag && (
-                  <button
-                    type="button"
-                    className="tag-pill clear"
-                    onClick={() => onTagFilterChange(null)}
-                  >
-                    <X size={11} />
-                    <span>Clear tag</span>
-                  </button>
-                )}
-              </div>
-            )}
           </div>
         )}
       </section>
@@ -377,26 +344,6 @@ export function BookmarksView({
                 <span>Tag</span>
               </button>
             </form>
-
-            <button
-              type="button"
-              className="chip-btn"
-              disabled={selectedIdArray.length === 0}
-              onClick={() => onBulkSetChecked(selectedIdArray, true)}
-            >
-              <CheckCircle2 size={12} />
-              <span>Mark Checked</span>
-            </button>
-
-            <button
-              type="button"
-              className="chip-btn"
-              disabled={selectedIdArray.length === 0}
-              onClick={() => onBulkSetChecked(selectedIdArray, false)}
-            >
-              <Circle size={12} />
-              <span>Uncheck</span>
-            </button>
 
             <button
               type="button"
@@ -439,7 +386,7 @@ export function BookmarksView({
           <h2>No Bookmarked Players Yet</h2>
           <p>
             Click the bookmark icon on any avatar card or inside Quick-Look while exploring friend
-            lists. Your bookmarked players will appear here with tags, notes, and in-game triage.
+            lists. Organize your bookmarks with custom tags and notes.
           </p>
           {returnLabel && (
             <button type="button" className="pill-btn primary" onClick={onReturnToBranch}>
@@ -451,13 +398,12 @@ export function BookmarksView({
       ) : filteredItems.length === 0 ? (
         <section className="hero-empty">
           <h2>No Matching Bookmarks</h2>
-          <p>No bookmarked players match your current search, status, or tag filters.</p>
+          <p>No bookmarked players match your current search or tag filter.</p>
           <button
             type="button"
             className="pill-btn"
             onClick={() => {
               onSearchChange("");
-              onStatusFilterChange("all");
               onTagFilterChange(null);
             }}
           >
@@ -483,7 +429,7 @@ export function BookmarksView({
             return (
               <article
                 key={item.id}
-                className={`wall-card${item.checked ? " bookmark-checked" : ""}${isSelected ? " bookmark-selected" : ""}`}
+                className={`wall-card${isSelected ? " bookmark-selected" : ""}`}
               >
                 <div
                   className="wall-plinth"
@@ -507,7 +453,7 @@ export function BookmarksView({
                     <div className="wall-placeholder">No render</div>
                   )}
 
-                  {selectMode ? (
+                  {selectMode && (
                     <button
                       type="button"
                       className={`select-badge${isSelected ? " selected" : ""}`}
@@ -518,19 +464,6 @@ export function BookmarksView({
                       }}
                     >
                       {isSelected && <Check size={13} />}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className={`check-fab${item.checked ? " checked" : ""}`}
-                      title={item.checked ? "Checked in-game (click to uncheck)" : "Mark as checked in-game"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleChecked(item.id);
-                      }}
-                    >
-                      <Check size={13} />
-                      <span>{item.checked ? "Checked" : "Check"}</span>
                     </button>
                   )}
 
