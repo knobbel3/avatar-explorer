@@ -708,7 +708,7 @@ export async function getAvatarDetails(userId: number): Promise<AvatarDetailsRes
   return payload;
 }
 
-const ALLOWED_CDN_HOST_RE = /^(?:t[0-7]|tr|c[0-7])\.rbxcdn\.com$/;
+const ALLOWED_CDN_HOST_RE = /^(?:[a-z0-9-]+\.rbxcdn\.com|mats-thumbnails\.roblox\.com)$/i;
 
 export function isAllowedRobloxCdnUrl(rawUrl: string): boolean {
   try {
@@ -725,7 +725,7 @@ export function isAllowedRobloxCdnUrl(rawUrl: string): boolean {
  */
 export function resolveRobloxCdnHash(hashOrUrl: string): string {
   const trimmed = hashOrUrl.trim();
-  if (trimmed.startsWith("https://")) return trimmed;
+  if (trimmed.startsWith("https://") || trimmed.startsWith("/")) return trimmed;
   let hash = 31;
   for (let i = 0; i < trimmed.length; i++) {
     hash ^= trimmed.charCodeAt(i);
@@ -735,11 +735,50 @@ export function resolveRobloxCdnHash(hashOrUrl: string): string {
 
 function toCdnProxyUrl(hashOrUrl: string): string {
   const resolved = resolveRobloxCdnHash(hashOrUrl);
+  if (resolved.startsWith("/")) return resolved;
   return `/api/roblox-cdn?url=${encodeURIComponent(resolved)}`;
 }
 
-const MTL_TEXTURE_KEYS = new Set(["map_kd", "map_ke", "norm", "map_bump", "bump"]);
-const MTL_IGNORED_KEYS = new Set(["ka", "ks", "ns", "map_d", "map_ks", "map_ns"]);
+// Texture keys actively consumed by Roblox's Thumbnails3d.js MaterialCreator (sh)
+const MTL_TEXTURE_KEYS = new Set([
+  "map_kd",
+  "map_ks",
+  "map_ns",
+  "map_ke",
+  "norm",
+  "map_bump",
+  "bump",
+]);
+// Unused legacy/duplicate keys ignored by Roblox's MaterialCreator (sh)
+const MTL_IGNORED_KEYS = new Set(["ka", "ks", "ns", "map_ka", "map_d"]);
+
+function rewriteMtlTextureDirective(directive: string, rest: string): string {
+  const tokens = rest.split(/\s+/);
+  const optionTokens: string[] = [];
+  const urlTokens: string[] = [];
+
+  for (let i = 0; i < tokens.length; ) {
+    const tok = tokens[i];
+    if (tok === "-bm" && i + 1 < tokens.length) {
+      optionTokens.push(tokens[i], tokens[i + 1]);
+      i += 2;
+    } else if ((tok === "-s" || tok === "-o") && i + 3 < tokens.length) {
+      optionTokens.push(tokens[i], tokens[i + 1], tokens[i + 2], tokens[i + 3]);
+      i += 4;
+    } else {
+      urlTokens.push(tok);
+      i += 1;
+    }
+  }
+
+  const rawAsset = urlTokens.join(" ").trim();
+  if (!rawAsset) return `${directive} ${rest}`;
+
+  const proxied = toCdnProxyUrl(rawAsset);
+  return optionTokens.length > 0
+    ? `${directive} ${optionTokens.join(" ")} ${proxied}`
+    : `${directive} ${proxied}`;
+}
 
 function rewriteMtlForProxy(mtlRaw: string): { mtlText: string; doubleSidedMaterials: string[] } {
   const doubleSidedMaterials: string[] = [];
@@ -754,7 +793,8 @@ function rewriteMtlForProxy(mtlRaw: string): { mtlText: string; doubleSidedMater
     }
 
     const spaceIdx = trimmed.search(/\s/);
-    const key = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+    const directive = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
+    const key = directive.toLowerCase();
     const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx).trim();
 
     if (key === "newmtl") {
@@ -767,21 +807,20 @@ function rewriteMtlForProxy(mtlRaw: string): { mtlText: string; doubleSidedMater
       if (rest === "1" && currentMaterial) {
         doubleSidedMaterials.push(currentMaterial);
       }
+      outLines.push(rawLine);
       continue;
     }
 
-    if (key.startsWith("rbx_") || MTL_IGNORED_KEYS.has(key)) {
+    if (MTL_IGNORED_KEYS.has(key)) {
       continue;
     }
 
     if (MTL_TEXTURE_KEYS.has(key) && rest) {
-      const tokens = rest.split(/\s+/);
-      const urlToken = tokens[tokens.length - 1];
-      tokens[tokens.length - 1] = toCdnProxyUrl(urlToken);
-      outLines.push(`${trimmed.slice(0, spaceIdx)} ${tokens.join(" ")}`);
+      outLines.push(rewriteMtlTextureDirective(directive, rest));
       continue;
     }
 
+    // Preserve Kd, Ke, d, Tr, rbx_alphamode, rbx_color, etc. verbatim
     outLines.push(rawLine);
   }
 

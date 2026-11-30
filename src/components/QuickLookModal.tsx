@@ -330,6 +330,7 @@ export function QuickLookModal({
                 key={user.id}
                 userId={user.id}
                 authNonce={authNonce}
+                refreshNonce={activeRefreshNonce}
                 onRequireAuth={onOpenAccount}
                 onFallback2D={() => setRenderMode("2d")}
               />
