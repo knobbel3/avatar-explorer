@@ -16,7 +16,8 @@ import { SettingsPopover } from "./SettingsPopover";
 
 interface TopBarProps {
   searchInput: string;
-  savedCount: number;
+  bookmarksCount: number;
+  bookmarksActive: boolean;
   authSession: AuthSessionResponse;
   authChecking: boolean;
   prefs: UserPreferences;
@@ -25,7 +26,7 @@ interface TopBarProps {
   onSearchInputChange: (val: string) => void;
   onSubmitSearch: () => void;
   onToggleSidebar: () => void;
-  onOpenSaved: () => void;
+  onToggleBookmarks: () => void;
   onToggleAccount: () => void;
   onCloseAccount: () => void;
   onToggleSettings: () => void;
@@ -44,7 +45,8 @@ const NEXT_PLINTH: Record<PlinthTone, PlinthTone> = {
 
 export function TopBar({
   searchInput,
-  savedCount,
+  bookmarksCount,
+  bookmarksActive,
   authSession,
   authChecking,
   prefs,
@@ -53,7 +55,7 @@ export function TopBar({
   onSearchInputChange,
   onSubmitSearch,
   onToggleSidebar,
-  onOpenSaved,
+  onToggleBookmarks,
   onToggleAccount,
   onCloseAccount,
   onToggleSettings,
@@ -102,17 +104,17 @@ export function TopBar({
       <div className="topbar-right">
         <button
           type="button"
-          className="pill-btn"
-          title="Open Saved Avatars"
-          onClick={onOpenSaved}
+          className={`pill-btn ${bookmarksActive ? "active" : ""}`}
+          title={bookmarksActive ? "Back to exploration wall" : "Open Bookmarks"}
+          onClick={onToggleBookmarks}
         >
           <Heart
             size={14}
-            color={savedCount > 0 ? "var(--heart)" : "currentColor"}
-            fill={savedCount > 0 ? "var(--heart)" : "none"}
+            color={bookmarksCount > 0 ? "var(--heart)" : "currentColor"}
+            fill={bookmarksCount > 0 ? "var(--heart)" : "none"}
           />
-          <span>Saved</span>
-          <span className="count-pill">{savedCount}</span>
+          <span>Bookmarks</span>
+          <span className="count-pill">{bookmarksCount}</span>
         </button>
 
         <button

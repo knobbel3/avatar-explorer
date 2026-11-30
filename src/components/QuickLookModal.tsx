@@ -4,18 +4,22 @@ import { useEffect, useState } from "react";
 import {
   ArrowRight,
   Box,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Circle,
   Copy,
   ExternalLink,
   Heart,
   Image as ImageIcon,
   Plus,
+  StickyNote,
+  Tag,
   X,
 } from "lucide-react";
-import type { AvatarDetailsResponse, AvatarUser } from "@/lib/types";
+import type { AvatarDetailsResponse, AvatarUser, SavedAvatar } from "@/lib/types";
 import { Avatar3DViewer } from "./Avatar3DViewer";
 
 interface QuickLookModalProps {
@@ -23,12 +27,17 @@ interface QuickLookModalProps {
   authNonce: number;
   hasPrev: boolean;
   hasNext: boolean;
-  isSaved: boolean;
+  bookmark: SavedAvatar | null;
+  existingTags: string[];
   isQueued: boolean;
   onClose: () => void;
   onStepPrev: () => void;
   onStepNext: () => void;
-  onToggleSave: (user: AvatarUser) => void;
+  onToggleBookmark: (user: AvatarUser) => void;
+  onUpdateBookmarkMeta: (
+    user: AvatarUser,
+    patch: { checked?: boolean; tags?: string[]; note?: string }
+  ) => void;
   onQueueBranch: (user: AvatarUser) => void;
   onJumpBranch: (user: AvatarUser) => void;
   onCopyText: (text: string, label: string) => void;
@@ -43,12 +52,14 @@ export function QuickLookModal({
   authNonce,
   hasPrev,
   hasNext,
-  isSaved,
+  bookmark,
+  existingTags,
   isQueued,
   onClose,
   onStepPrev,
   onStepNext,
-  onToggleSave,
+  onToggleBookmark,
+  onUpdateBookmarkMeta,
   onQueueBranch,
   onJumpBranch,
   onCopyText,
@@ -59,6 +70,11 @@ export function QuickLookModal({
   const [wornExpanded, setWornExpanded] = useState(false);
   const [details, setDetails] = useState<AvatarDetailsResponse | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
+  const [tagDraft, setTagDraft] = useState("");
+
+  useEffect(() => {
+    setTagDraft("");
+  }, [user?.id]);
 
   // Instant 720x720 HD render upgrade without blocking modal open
   useEffect(() => {
@@ -125,8 +141,29 @@ export function QuickLookModal({
 
   if (!user) return null;
 
+  const isBookmarked = Boolean(bookmark);
+  const currentTags = bookmark?.tags || [];
+  const suggestedTags = existingTags.filter((t) => !currentTags.includes(t)).slice(0, 5);
   const displayUrl = hdUrl || user.avatarUrl;
   const usernameText = user.username || String(user.id);
+  const userWithBestThumb: AvatarUser = { ...user, avatarUrl: displayUrl || user.avatarUrl };
+
+  const addTag = (raw: string) => {
+    const clean = raw.trim().replace(/^#+/, "").toLowerCase();
+    if (!clean) return;
+    if (currentTags.includes(clean)) {
+      setTagDraft("");
+      return;
+    }
+    onUpdateBookmarkMeta(userWithBestThumb, { tags: [...currentTags, clean] });
+    setTagDraft("");
+  };
+
+  const removeTag = (tagToRemove: string) => {
+    onUpdateBookmarkMeta(userWithBestThumb, {
+      tags: currentTags.filter((t) => t !== tagToRemove),
+    });
+  };
 
   return (
     <div className="lightbox-backdrop" onClick={onClose}>
@@ -200,15 +237,15 @@ export function QuickLookModal({
 
               <button
                 type="button"
-                className={`pill-btn ${isSaved ? "active" : ""}`}
-                onClick={() => onToggleSave({ ...user, avatarUrl: displayUrl || user.avatarUrl })}
+                className={`pill-btn ${isBookmarked ? "active" : ""}`}
+                onClick={() => onToggleBookmark(userWithBestThumb)}
               >
                 <Heart
                   size={14}
-                  color={isSaved ? "var(--heart)" : "currentColor"}
-                  fill={isSaved ? "var(--heart)" : "none"}
+                  color={isBookmarked ? "var(--heart)" : "currentColor"}
+                  fill={isBookmarked ? "var(--heart)" : "none"}
                 />
-                <span>{isSaved ? "Saved" : "Save"}</span>
+                <span>{isBookmarked ? "Bookmarked" : "Bookmark"}</span>
               </button>
             </div>
 
@@ -267,6 +304,87 @@ export function QuickLookModal({
                 <ExternalLink size={14} />
               </a>
             </div>
+
+            {isBookmarked && (
+              <div className="ql-bookmark-meta">
+                <div className="ql-meta-header">
+                  <span className="popover-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <Tag size={11} />
+                    <span>Bookmark Tags & Note</span>
+                  </span>
+
+                  <button
+                    type="button"
+                    className={`chip-btn ${bookmark?.checked ? "checked-pill" : ""}`}
+                    onClick={() =>
+                      onUpdateBookmarkMeta(userWithBestThumb, { checked: !bookmark?.checked })
+                    }
+                  >
+                    {bookmark?.checked ? <CheckCircle2 size={12} /> : <Circle size={12} />}
+                    <span>{bookmark?.checked ? "Checked in-game" : "Mark checked"}</span>
+                  </button>
+                </div>
+
+                <div className="ql-tags-wrap">
+                  {currentTags.map((tag) => (
+                    <span key={tag} className="tag-pill active">
+                      <span>#{tag}</span>
+                      <button
+                        type="button"
+                        className="tag-remove-x"
+                        title={`Remove #${tag}`}
+                        onClick={() => removeTag(tag)}
+                      >
+                        <X size={10} />
+                      </button>
+                    </span>
+                  ))}
+                  <input
+                    type="text"
+                    className="ql-tag-input"
+                    value={tagDraft}
+                    placeholder="+ Add tag (Enter)"
+                    onChange={(e) => setTagDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === ",") {
+                        e.preventDefault();
+                        addTag(tagDraft);
+                      } else if (e.key === "Backspace" && !tagDraft && currentTags.length > 0) {
+                        removeTag(currentTags[currentTags.length - 1]);
+                      }
+                    }}
+                  />
+                </div>
+
+                {suggestedTags.length > 0 && (
+                  <div className="ql-tag-suggestions">
+                    {suggestedTags.map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        className="tag-pill suggestion"
+                        onClick={() => addTag(t)}
+                      >
+                        +{t}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="ql-note-wrap">
+                  <StickyNote size={13} color="var(--muted)" />
+                  <input
+                    type="text"
+                    className="ql-note-input"
+                    value={bookmark?.note || ""}
+                    placeholder="Short note (e.g. cool hair + layered jacket)..."
+                    onChange={(e) =>
+                      onUpdateBookmarkMeta(userWithBestThumb, { note: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+            )}
 
             <button
               type="button"

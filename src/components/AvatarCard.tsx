@@ -58,7 +58,7 @@ export function AvatarCard({
         <button
           type="button"
           className={`save-fab${isSaved ? " saved" : ""}`}
-          title={isSaved ? "Remove from Saved" : "Save avatar"}
+          title={isSaved ? "Remove bookmark" : "Bookmark player"}
           onClick={(e) => {
             e.stopPropagation();
             onToggleSave(user);
