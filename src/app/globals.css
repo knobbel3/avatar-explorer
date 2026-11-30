@@ -1588,7 +1588,8 @@ kbd {
   color: #fca5a5;
 }
 
-.viewer-3d-controls {
+.viewer-3d-controls,
+.stage-2d-controls {
   position: absolute;
   left: 12px;
   bottom: 10px;

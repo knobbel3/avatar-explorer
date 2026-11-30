@@ -194,25 +194,44 @@ interface ThumbnailItem {
   imageUrl?: string | null;
 }
 
+export function invalidateUserRenderCaches(userIds: number[]): void {
+  const sizes: AvatarSize[] = ["100x100", "150x150", "352x352", "420x420", "720x720"];
+  const types: ThumbnailType[] = ["Avatar", "AvatarHeadShot"];
+  for (const id of userIds) {
+    if (!Number.isFinite(id) || id <= 0) continue;
+    for (const t of types) {
+      for (const s of sizes) {
+        cache.delete(`thumb:${t}:${s}:${id}`);
+      }
+    }
+    cache.delete(`avatar-3d:${id}`);
+    cache.delete(`avatar-details:${id}`);
+  }
+}
+
 export async function batchFetchThumbnails(
   userIds: number[],
-  options: { type?: ThumbnailType; size?: AvatarSize; maxRetries?: number } = {}
+  options: { type?: ThumbnailType; size?: AvatarSize; maxRetries?: number; forceRefresh?: boolean } = {}
 ): Promise<Map<number, ThumbnailItem>> {
-  const { type = "Avatar", size = "420x420", maxRetries = 4 } = options;
+  const { type = "Avatar", size = "420x420", maxRetries = 4, forceRefresh = false } = options;
   const resultMap = new Map<number, ThumbnailItem>();
   let pendingIds = [...new Set(userIds.map(Number).filter((id) => Number.isFinite(id) && id > 0))];
   if (!pendingIds.length) return resultMap;
 
-  const uncached: number[] = [];
-  for (const id of pendingIds) {
-    const cachedUrl = getCached<string>(`thumb:${type}:${size}:${id}`);
-    if (cachedUrl) {
-      resultMap.set(id, { targetId: id, state: "Completed", imageUrl: cachedUrl });
-    } else {
-      uncached.push(id);
+  if (forceRefresh) {
+    invalidateUserRenderCaches(pendingIds);
+  } else {
+    const uncached: number[] = [];
+    for (const id of pendingIds) {
+      const cachedUrl = getCached<string>(`thumb:${type}:${size}:${id}`);
+      if (cachedUrl) {
+        resultMap.set(id, { targetId: id, state: "Completed", imageUrl: cachedUrl });
+      } else {
+        uncached.push(id);
+      }
     }
+    pendingIds = uncached;
   }
-  pendingIds = uncached;
 
   for (let attempt = 0; attempt <= maxRetries && pendingIds.length > 0; attempt++) {
     if (attempt > 0) {

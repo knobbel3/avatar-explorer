@@ -11,7 +11,23 @@ interface Avatar3DViewerProps {
   onFallback2D?: () => void;
 }
 
-const manifestCache = new Map<number, Avatar3DManifestResponse>();
+const MANIFEST_CACHE_TTL_MS = 5 * 60 * 1000;
+const manifestCache = new Map<number, { manifest: Avatar3DManifestResponse; fetchedAt: number }>();
+
+export function clearAvatar3DCache(userId?: number): void {
+  if (typeof userId === "number") manifestCache.delete(userId);
+  else manifestCache.clear();
+}
+
+function getFreshManifest(userId: number): Avatar3DManifestResponse | null {
+  const entry = manifestCache.get(userId);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > MANIFEST_CACHE_TTL_MS) {
+    manifestCache.delete(userId);
+    return null;
+  }
+  return entry.manifest;
+}
 
 export function Avatar3DViewer({
   userId,
@@ -47,7 +63,7 @@ export function Avatar3DViewer({
 
     async function init() {
       try {
-        let manifest = manifestCache.get(userId);
+        let manifest = getFreshManifest(userId);
         if (!manifest) {
           const res = await fetch(`/api/users/${userId}/avatar-3d`);
           const data = (await res.json().catch(() => ({}))) as Partial<Avatar3DManifestResponse> & {
@@ -61,7 +77,7 @@ export function Avatar3DViewer({
             throw new Error(data.error || `Failed to load 3D avatar (HTTP ${res.status})`);
           }
           manifest = data as Avatar3DManifestResponse;
-          manifestCache.set(userId, manifest);
+          manifestCache.set(userId, { manifest, fetchedAt: Date.now() });
         }
 
         if (disposed || !container) return;

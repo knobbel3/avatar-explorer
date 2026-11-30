@@ -13,12 +13,13 @@ import {
   ExternalLink,
   Image as ImageIcon,
   Plus,
+  RefreshCw,
   StickyNote,
   Tag,
   X,
 } from "lucide-react";
 import type { AvatarDetailsResponse, AvatarUser, SavedAvatar } from "@/lib/types";
-import { Avatar3DViewer } from "./Avatar3DViewer";
+import { Avatar3DViewer, clearAvatar3DCache } from "./Avatar3DViewer";
 
 interface QuickLookModalProps {
   user: AvatarUser | null;
@@ -37,14 +38,55 @@ interface QuickLookModalProps {
     user: AvatarUser,
     patch: { tags?: string[]; note?: string }
   ) => void;
+  onAvatarUrlRefreshed?: (userId: number, url: string) => void;
   onQueueBranch: (user: AvatarUser) => void;
   onJumpBranch: (user: AvatarUser) => void;
   onCopyText: (text: string, label: string) => void;
   onOpenAccount: () => void;
 }
 
-const hdCache = new Map<number, string>();
-const detailsCache = new Map<number, AvatarDetailsResponse>();
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const hdCache = new Map<number, { url: string; fetchedAt: number }>();
+const detailsCache = new Map<number, { data: AvatarDetailsResponse; fetchedAt: number }>();
+
+export function clearQuickLookCaches(userId?: number): void {
+  if (typeof userId === "number") {
+    hdCache.delete(userId);
+    detailsCache.delete(userId);
+  } else {
+    hdCache.clear();
+    detailsCache.clear();
+  }
+}
+
+function getFreshHdUrl(userId: number): string | null {
+  const entry = hdCache.get(userId);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > CACHE_TTL_MS) {
+    hdCache.delete(userId);
+    return null;
+  }
+  return entry.url;
+}
+
+function getFreshDetails(userId: number): AvatarDetailsResponse | null {
+  const entry = detailsCache.get(userId);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt > CACHE_TTL_MS) {
+    detailsCache.delete(userId);
+    return null;
+  }
+  return entry.data;
+}
+
+function preloadImage(url: string): Promise<void> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve();
+    img.onerror = () => resolve();
+    img.src = url;
+  });
+}
 
 export function QuickLookModal({
   user,
@@ -60,22 +102,39 @@ export function QuickLookModal({
   onStepNext,
   onToggleBookmark,
   onUpdateBookmarkMeta,
+  onAvatarUrlRefreshed,
   onQueueBranch,
   onJumpBranch,
   onCopyText,
   onOpenAccount,
 }: QuickLookModalProps) {
   const [renderMode, setRenderMode] = useState<"2d" | "3d">("2d");
-  const [hdUrl, setHdUrl] = useState<string | null>(null);
+  const [hdState, setHdState] = useState<{ userId: number; url: string } | null>(null);
+  const [hdRefreshing, setHdRefreshing] = useState(false);
+  const [refreshRequest, setRefreshRequest] = useState<{ userId: number; nonce: number } | null>(
+    null
+  );
   const [wornExpanded, setWornExpanded] = useState(false);
-  const [details, setDetails] = useState<AvatarDetailsResponse | null>(null);
+  const [detailsState, setDetailsState] = useState<{
+    userId: number;
+    data: AvatarDetailsResponse;
+  } | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
   const tagInputRef = useRef<HTMLInputElement | null>(null);
 
+  const userId = user?.id ?? null;
+  const activeRefreshNonce =
+    refreshRequest && refreshRequest.userId === userId ? refreshRequest.nonce : 0;
+
   useEffect(() => {
     setTagDraft("");
-  }, [user?.id]);
+    setRefreshRequest((prev) => (prev && prev.userId !== userId ? null : prev));
+    if (userId === null) {
+      setHdState(null);
+      setDetailsState(null);
+    }
+  }, [userId]);
 
   useEffect(() => {
     if (user && bookmark && autoFocusTag) {
@@ -101,58 +160,86 @@ export function QuickLookModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [user, bookmark, onToggleBookmark]);
 
-  // Instant 720x720 HD render upgrade without blocking modal open
+  // Fetch 720x720 HD render scoped strictly to userId (preloaded before swap to prevent flashes)
   useEffect(() => {
-    if (!user) return;
-    const cached = hdCache.get(user.id);
-    if (cached) {
-      setHdUrl(cached);
-      return;
+    if (userId === null) return;
+    const forceRefresh = activeRefreshNonce > 0;
+
+    if (!forceRefresh) {
+      const cached = getFreshHdUrl(userId);
+      if (cached) {
+        setHdState({ userId, url: cached });
+        setHdRefreshing(false);
+        return;
+      }
     }
-    setHdUrl(null);
+
     let cancelled = false;
+    setHdRefreshing(true);
 
     fetch("/api/thumbnails/avatars", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userIds: [user.id], size: "720x720", type: "Avatar" }),
+      body: JSON.stringify({
+        userIds: [userId],
+        size: "720x720",
+        type: "Avatar",
+        forceRefresh,
+      }),
     })
       .then((r) => r.json())
-      .then((payload: { data?: Array<{ targetId: number; imageUrl?: string }> }) => {
-        if (cancelled) return;
-        const url = payload.data?.[0]?.imageUrl;
-        if (url) {
-          hdCache.set(user.id, url);
-          setHdUrl(url);
+      .then(
+        async (payload: {
+          data?: Array<{ targetId: number; state?: string; imageUrl?: string }>;
+        }) => {
+          if (cancelled) return;
+          const match =
+            payload.data?.find((item) => item.targetId === userId) ?? payload.data?.[0];
+          const url =
+            match?.imageUrl && (!match.state || match.state === "Completed")
+              ? match.imageUrl
+              : null;
+          if (url) {
+            await preloadImage(url);
+            if (cancelled) return;
+            hdCache.set(userId, { url, fetchedAt: Date.now() });
+            setHdState({ userId, url });
+            if (forceRefresh) {
+              onAvatarUrlRefreshed?.(userId, url);
+            }
+          }
         }
-      })
-      .catch(() => {});
+      )
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setHdRefreshing(false);
+      });
 
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [userId, activeRefreshNonce, onAvatarUrlRefreshed]);
 
   // Fetch worn items only when expanded
   useEffect(() => {
-    if (!user || !wornExpanded) {
-      setDetails(null);
+    if (userId === null || !wornExpanded) {
+      setDetailsState(null);
       return;
     }
-    const cached = detailsCache.get(user.id);
+    const cached = getFreshDetails(userId);
     if (cached) {
-      setDetails(cached);
+      setDetailsState({ userId, data: cached });
       return;
     }
 
     let cancelled = false;
     setDetailsLoading(true);
-    fetch(`/api/users/${user.id}/avatar-details`)
+    fetch(`/api/users/${userId}/avatar-details`)
       .then((r) => r.json())
       .then((data: AvatarDetailsResponse) => {
         if (cancelled) return;
-        detailsCache.set(user.id, data);
-        setDetails(data);
+        detailsCache.set(userId, { data, fetchedAt: Date.now() });
+        setDetailsState({ userId, data });
       })
       .catch(() => {})
       .finally(() => {
@@ -162,16 +249,26 @@ export function QuickLookModal({
     return () => {
       cancelled = true;
     };
-  }, [user, wornExpanded]);
+  }, [userId, wornExpanded]);
 
   if (!user) return null;
 
   const isBookmarked = Boolean(bookmark);
   const currentTags = bookmark?.tags || [];
   const suggestedTags = existingTags.filter((t) => !currentTags.includes(t)).slice(0, 5);
-  const displayUrl = hdUrl || user.avatarUrl;
+  const cachedHd = getFreshHdUrl(user.id);
+  const activeHdUrl = hdState && hdState.userId === user.id ? hdState.url : cachedHd;
+  const fallbackUrl = bookmark?.avatarUrl || user.avatarUrl;
+  const displayUrl = activeHdUrl || fallbackUrl;
+  const details = detailsState && detailsState.userId === user.id ? detailsState.data : null;
   const usernameText = user.username || String(user.id);
   const userWithBestThumb: AvatarUser = { ...user, avatarUrl: displayUrl || user.avatarUrl };
+
+  const handleForceRefresh2D = () => {
+    clearQuickLookCaches(user.id);
+    clearAvatar3DCache(user.id);
+    setRefreshRequest((prev) => ({ userId: user.id, nonce: (prev?.nonce ?? 0) + 1 }));
+  };
 
   const addTag = (raw: string) => {
     const clean = raw.trim().replace(/^#+/, "").toLowerCase();
@@ -237,7 +334,7 @@ export function QuickLookModal({
                 onFallback2D={() => setRenderMode("2d")}
               />
             ) : displayUrl ? (
-              <img src={displayUrl} alt={user.displayName || usernameText} />
+              <img key={user.id} src={displayUrl} alt={user.displayName || usernameText} />
             ) : (
               <div className="wall-placeholder">No avatar render</div>
             )}
@@ -246,7 +343,21 @@ export function QuickLookModal({
               <X size={16} />
             </button>
 
-            {renderMode === "2d" && hdUrl && <span className="lightbox-hd-badge">720p HD</span>}
+            {renderMode === "2d" && (
+              <div className="stage-2d-controls">
+                <button
+                  type="button"
+                  className="stage-mini-btn"
+                  title="Force refresh 2D render from Roblox"
+                  disabled={hdRefreshing}
+                  onClick={handleForceRefresh2D}
+                >
+                  <RefreshCw size={12} className={hdRefreshing ? "spin" : ""} />
+                </button>
+              </div>
+            )}
+
+            {renderMode === "2d" && activeHdUrl && <span className="lightbox-hd-badge">720p HD</span>}
           </div>
 
           <div className="lightbox-body">

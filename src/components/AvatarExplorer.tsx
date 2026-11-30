@@ -16,10 +16,11 @@ import type {
   WorkspaceBranch,
 } from "@/lib/types";
 import { AvatarCard, AvatarSkeletonCard } from "./AvatarCard";
+import { clearAvatar3DCache } from "./Avatar3DViewer";
 import { BookmarksView } from "./BookmarksView";
 import { ContextStrip } from "./ContextStrip";
 import { ExplorationSidebar } from "./ExplorationSidebar";
-import { QuickLookModal } from "./QuickLookModal";
+import { clearQuickLookCaches, QuickLookModal } from "./QuickLookModal";
 import { ToastHost } from "./ToastHost";
 import { TopBar } from "./TopBar";
 
@@ -1130,6 +1131,8 @@ export function AvatarExplorer() {
     if (allIds.length === 0 || refreshingBookmarks) return;
 
     setRefreshingBookmarks(true);
+    clearQuickLookCaches();
+    clearAvatar3DCache();
     try {
       const updatedUrls = new Map<number, string>();
       for (let i = 0; i < allIds.length; i += 100) {
@@ -1137,7 +1140,12 @@ export function AvatarExplorer() {
         const res = await fetch("/api/thumbnails/avatars", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ userIds: chunk, size: prefs.thumbSize, type: thumbType }),
+          body: JSON.stringify({
+            userIds: chunk,
+            size: prefs.thumbSize,
+            type: thumbType,
+            forceRefresh: true,
+          }),
         });
         if (!res.ok) continue;
         const payload = (await res.json()) as {
@@ -1156,6 +1164,11 @@ export function AvatarExplorer() {
       savedMapRef.current = next;
       setSavedMap(next);
       persistBookmarks(next);
+      setQuickLookUser((prev) => {
+        if (!prev) return prev;
+        const updated = updatedUrls.get(prev.id);
+        return updated ? { ...prev, avatarUrl: updated } : prev;
+      });
       pushToast(`Refreshed ${updatedUrls.size} avatar render${updatedUrls.size === 1 ? "" : "s"}`, "success");
     } catch {
       pushToast("Failed to refresh renders", "error");
@@ -1163,6 +1176,22 @@ export function AvatarExplorer() {
       setRefreshingBookmarks(false);
     }
   }, [persistBookmarks, prefs.thumbSize, pushToast, refreshingBookmarks, savedMap, thumbType]);
+
+  const handleAvatarUrlRefreshed = useCallback(
+    (userId: number, url: string) => {
+      const current = savedMapRef.current;
+      const existing = current.get(userId);
+      if (existing && existing.avatarUrl !== url) {
+        const next = new Map(current);
+        next.set(userId, { ...existing, avatarUrl: url });
+        savedMapRef.current = next;
+        setSavedMap(next);
+        persistBookmarks(next);
+      }
+      setQuickLookUser((prev) => (prev && prev.id === userId ? { ...prev, avatarUrl: url } : prev));
+    },
+    [persistBookmarks]
+  );
 
   const handleClearTagFilters = useCallback(() => {
     setIncludeTags([]);
@@ -1778,6 +1807,7 @@ export function AvatarExplorer() {
         }}
         onToggleBookmark={toggleSaveUser}
         onUpdateBookmarkMeta={updateBookmarkMeta}
+        onAvatarUrlRefreshed={handleAvatarUrlRefreshed}
         onQueueBranch={queueBranch}
         onJumpBranch={(u) => jumpToBranch(u)}
         onCopyText={copyText}
