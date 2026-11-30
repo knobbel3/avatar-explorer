@@ -17,7 +17,8 @@ import type {
 export const SESSION_COOKIE_NAME = "rbx_session";
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 500;
+const THUMB_CACHE_TTL_MS = 3 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 2000;
 const ALLOWED_SIZES = new Set<AvatarSize>(["100x100", "150x150", "352x352", "420x420", "720x720"]);
 
 interface CacheEntry<T> {
@@ -194,6 +195,12 @@ interface ThumbnailItem {
   imageUrl?: string | null;
 }
 
+function extractAvatarHash(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = url.match(/30DAY-[^-]+-([A-Fa-f0-9]+)-/);
+  return match ? match[1].toUpperCase() : null;
+}
+
 export function invalidateUserRenderCaches(userIds: number[]): void {
   const sizes: AvatarSize[] = ["100x100", "150x150", "352x352", "420x420", "720x720"];
   const types: ThumbnailType[] = ["Avatar", "AvatarHeadShot"];
@@ -204,6 +211,7 @@ export function invalidateUserRenderCaches(userIds: number[]): void {
         cache.delete(`thumb:${t}:${s}:${id}`);
       }
     }
+    cache.delete(`avatar-hash:${id}`);
     cache.delete(`avatar-3d:${id}`);
     cache.delete(`avatar-details:${id}`);
   }
@@ -224,7 +232,9 @@ export async function batchFetchThumbnails(
     const uncached: number[] = [];
     for (const id of pendingIds) {
       const cachedUrl = getCached<string>(`thumb:${type}:${size}:${id}`);
-      if (cachedUrl) {
+      const latestHash = getCached<string>(`avatar-hash:${id}`);
+      const cachedHash = extractAvatarHash(cachedUrl);
+      if (cachedUrl && (!latestHash || !cachedHash || cachedHash === latestHash)) {
         resultMap.set(id, { targetId: id, state: "Completed", imageUrl: cachedUrl });
       } else {
         uncached.push(id);
@@ -259,7 +269,16 @@ export async function batchFetchThumbnails(
       for (const item of resp.data.data) {
         if (item.state === "Completed" && item.imageUrl) {
           resultMap.set(item.targetId, item);
-          setCached(`thumb:${type}:${size}:${item.targetId}`, item.imageUrl, 15 * 60 * 1000);
+          const newHash = extractAvatarHash(item.imageUrl);
+          const prevHash = getCached<string>(`avatar-hash:${item.targetId}`);
+          if (newHash && prevHash && newHash !== prevHash) {
+            // Player changed outfit since an earlier resolution was cached — evict stale sizes/3D
+            invalidateUserRenderCaches([item.targetId]);
+          }
+          if (newHash) {
+            setCached(`avatar-hash:${item.targetId}`, newHash, 30 * 60 * 1000);
+          }
+          setCached(`thumb:${type}:${size}:${item.targetId}`, item.imageUrl, THUMB_CACHE_TTL_MS);
         } else if (item.state === "Pending" || item.state === "InReview") {
           nextPending.push(item.targetId);
           resultMap.set(item.targetId, item);
@@ -411,9 +430,35 @@ export async function searchUsers(
   }
 
   const thumbType: ThumbnailType = size === "150x150" ? "AvatarHeadShot" : "Avatar";
-  const cacheKey = `search-v2:${thumbType}:${size}:${q.toLowerCase()}`;
-  const cached = getCached<SearchUsersResponse>(cacheKey);
-  if (cached) return cached;
+  const rosterCacheKey = `search-roster-v2:${q.toLowerCase()}`;
+  const cachedRoster = getCached<
+    Array<{
+      id: number;
+      username: string;
+      displayName: string;
+      hasVerifiedBadge: boolean;
+      description?: string;
+      created?: string | null;
+      friendsCount?: number | null;
+    }>
+  >(rosterCacheKey);
+
+  if (cachedRoster) {
+    const thumbMap = await batchFetchThumbnails(
+      cachedRoster.map((u) => u.id),
+      { type: thumbType, size }
+    );
+    return {
+      users: cachedRoster.map((u) => {
+        const thumb = thumbMap.get(u.id);
+        return {
+          ...u,
+          avatarUrl: thumb?.imageUrl || null,
+          avatarState: thumb?.state || "Unavailable",
+        };
+      }),
+    };
+  }
 
   const urlMatch = q.match(/roblox\.com\/users\/(\d+)/i);
   const directId = urlMatch ? urlMatch[1] : /^\d+$/.test(q) ? q : null;
@@ -434,24 +479,26 @@ export async function searchUsers(
     }
 
     const u = userRes.data;
+    const rosterEntry = {
+      id: u.id,
+      username: u.name,
+      displayName: u.displayName,
+      hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
+      description: u.description || "",
+      created: u.created || null,
+      friendsCount: countRes.ok ? (countRes.data?.count ?? null) : null,
+    };
+    setCached(rosterCacheKey, [rosterEntry]);
     const thumb = thumbMap.get(u.id);
-    const payload: SearchUsersResponse = {
+    return {
       users: [
         {
-          id: u.id,
-          username: u.name,
-          displayName: u.displayName,
-          hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
-          description: u.description || "",
-          created: u.created || null,
-          friendsCount: countRes.ok ? (countRes.data?.count ?? null) : null,
+          ...rosterEntry,
           avatarUrl: thumb?.imageUrl || null,
           avatarState: thumb?.state || "Unavailable",
         },
       ],
     };
-    setCached(cacheKey, payload);
-    return payload;
   }
 
   const cleanKeyword = q.replace(/^@+/, "").trim();
@@ -564,12 +611,13 @@ export async function searchUsers(
   }
 
   const topUsers = merged.slice(0, 25);
+  setCached(rosterCacheKey, topUsers);
   const thumbMap = await batchFetchThumbnails(
     topUsers.map((u) => u.id),
     { type: thumbType, size }
   );
 
-  const payload: SearchUsersResponse = {
+  return {
     users: topUsers.map((u) => {
       const thumb = thumbMap.get(u.id);
       return {
@@ -582,8 +630,6 @@ export async function searchUsers(
       };
     }),
   };
-  setCached(cacheKey, payload);
-  return payload;
 }
 
 export async function getUserSummary(userId: number, size: AvatarSize): Promise<AvatarUser> {
@@ -667,9 +713,40 @@ export async function getUserFriends(params: {
   }
 
   const clampedLimit = Math.min(Math.max(limit, 1), 100);
-  const cacheKey = `friends-v2:${mode}:${type}:${size}:${userId}:${clampedLimit}:${cursor}`;
-  const cached = getCached<FriendsPageResponse>(cacheKey);
-  if (cached) return { ...cached, fromCache: true };
+  const rosterCacheKey = `friends-roster-v2:${mode}:${userId}:${clampedLimit}:${cursor}`;
+  const cachedRoster = getCached<{
+    rawIds: number[];
+    prevCursor: string | null;
+    nextCursor: string | null;
+    profiles: Array<[number, Partial<AvatarUser>]>;
+  }>(rosterCacheKey);
+
+  if (cachedRoster) {
+    const profileMap = new Map(cachedRoster.profiles);
+    const thumbMap = await batchFetchThumbnails(cachedRoster.rawIds, { type, size });
+    const friends: AvatarUser[] = cachedRoster.rawIds.map((id) => {
+      const profile = profileMap.get(id) || {};
+      const thumb = thumbMap.get(id);
+      return {
+        id,
+        username: profile.username || "",
+        displayName: profile.displayName || profile.username || `User ${id}`,
+        hasVerifiedBadge: Boolean(profile.hasVerifiedBadge),
+        isDeleted: Boolean(profile.isDeleted),
+        avatarUrl: thumb?.imageUrl || null,
+        avatarState: thumb?.state || "Unavailable",
+      };
+    });
+    return {
+      userId,
+      mode,
+      totalReturned: friends.length,
+      prevCursor: cachedRoster.prevCursor,
+      nextCursor: cachedRoster.nextCursor,
+      friends,
+      fromCache: true,
+    };
+  }
 
   let rawIds: number[] = [];
   let prevCursor: string | null = null;
@@ -726,8 +803,10 @@ export async function getUserFriends(params: {
     batchFetchThumbnails(rawIds, { type, size }),
   ]);
 
+  const combinedProfiles: Array<[number, Partial<AvatarUser>]> = [];
   const friends: AvatarUser[] = rawIds.map((id) => {
     const profile = inlineProfiles.get(id) || fetchedProfiles.get(id) || {};
+    combinedProfiles.push([id, profile]);
     const thumb = thumbMap.get(id);
     return {
       id,
@@ -740,16 +819,22 @@ export async function getUserFriends(params: {
     };
   });
 
-  const payload: FriendsPageResponse = {
+  setCached(rosterCacheKey, {
+    rawIds,
+    prevCursor,
+    nextCursor,
+    profiles: combinedProfiles,
+  });
+
+  return {
     userId,
     mode,
     totalReturned: friends.length,
     prevCursor,
     nextCursor,
     friends,
+    fromCache: false,
   };
-  setCached(cacheKey, payload);
-  return { ...payload, fromCache: false };
 }
 
 interface AvatarApiPayload {

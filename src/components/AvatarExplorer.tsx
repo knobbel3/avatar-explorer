@@ -47,16 +47,13 @@ function isDeletedOrBlankUser(u: AvatarUser): boolean {
   return false;
 }
 
-function urlMatchesThumbSpec(
-  url: string | null | undefined,
-  size: AvatarSize,
-  type: ThumbnailType
-): boolean {
-  if (!url) return false;
-  const [w, h] = size.split("x");
-  return url.toLowerCase().includes(`/${w}/${h}/${type.toLowerCase()}/`);
+function extractAvatarHash(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = url.match(/30DAY-[^-]+-([A-Fa-f0-9]+)-/);
+  return match ? match[1].toUpperCase() : null;
 }
 
+const BOOKMARK_THUMB_TTL_MS = 3 * 60 * 1000;
 const MAX_PERSISTED_SEEN = 5000;
 
 class ClientApiError extends Error {
@@ -142,7 +139,7 @@ export function AvatarExplorer() {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const bookmarksScrollRef = useRef(0);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const fetchedBookmarkSpecsRef = useRef<Map<string, Set<number>>>(new Map());
+  const fetchedBookmarkSpecsRef = useRef<Map<string, Map<number, number>>>(new Map());
   const bookmarkThumbOverridesRef = useRef<Record<string, Record<number, string>>>(
     bookmarkThumbOverrides
   );
@@ -1272,8 +1269,10 @@ export function AvatarExplorer() {
       }
 
       const specEntries: Record<number, string> = {};
-      const attempted = new Set<number>(allIds);
-      fetchedBookmarkSpecsRef.current.set(specKey, attempted);
+      const now = Date.now();
+      const fetchedTimes = new Map<number, number>();
+      for (const id of allIds) fetchedTimes.set(id, now);
+      fetchedBookmarkSpecsRef.current.set(specKey, fetchedTimes);
 
       const next = new Map(savedMapRef.current);
       for (const [id, url] of updatedUrls) {
@@ -1281,10 +1280,12 @@ export function AvatarExplorer() {
         const item = next.get(id);
         if (item) next.set(id, { ...item, avatarUrl: url });
       }
+      const nextOverrides = { [specKey]: specEntries };
+      bookmarkThumbOverridesRef.current = nextOverrides;
+      setBookmarkThumbOverrides(nextOverrides);
       savedMapRef.current = next;
       setSavedMap(next);
       persistBookmarks(next);
-      setBookmarkThumbOverrides({ [specKey]: specEntries });
       setQuickLookUser((prev) => {
         if (!prev) return prev;
         const updated = updatedUrls.get(prev.id);
@@ -1309,9 +1310,15 @@ export function AvatarExplorer() {
         setSavedMap(next);
         persistBookmarks(next);
       }
-      for (const set of fetchedBookmarkSpecsRef.current.values()) {
-        set.delete(userId);
+      for (const map of fetchedBookmarkSpecsRef.current.values()) {
+        map.delete(userId);
       }
+      let hd720Map = fetchedBookmarkSpecsRef.current.get("Avatar:720x720");
+      if (!hd720Map) {
+        hd720Map = new Map<number, number>();
+        fetchedBookmarkSpecsRef.current.set("Avatar:720x720", hd720Map);
+      }
+      hd720Map.set(userId, Date.now());
       setBookmarkThumbOverrides((prev) => {
         const next: Record<string, Record<number, string>> = {};
         for (const [k, map] of Object.entries(prev)) {
@@ -1455,27 +1462,26 @@ export function AvatarExplorer() {
 
   const thumbSpecKey = `${thumbType}:${prefs.thumbSize}`;
 
-  // Ensure bookmarked cards always follow the active Avatar Resolution setting (352 / 420 / 720 HD / Head)
+  // Ensure bookmarked cards always follow the active Avatar Resolution setting AND stay on the latest outfit
   useEffect(() => {
     if (!hydrated || viewMode !== "bookmarks" || savedMap.size === 0) return;
 
-    const existingOverrides = bookmarkThumbOverridesRef.current[thumbSpecKey] || {};
-    let attempted = fetchedBookmarkSpecsRef.current.get(thumbSpecKey);
-    if (!attempted) {
-      attempted = new Set<number>();
-      fetchedBookmarkSpecsRef.current.set(thumbSpecKey, attempted);
+    const now = Date.now();
+    let specFetchedMap = fetchedBookmarkSpecsRef.current.get(thumbSpecKey);
+    if (!specFetchedMap) {
+      specFetchedMap = new Map<number, number>();
+      fetchedBookmarkSpecsRef.current.set(thumbSpecKey, specFetchedMap);
     }
 
     const missingIds: number[] = [];
     for (const item of savedMap.values()) {
-      if (existingOverrides[item.id]) continue;
-      if (urlMatchesThumbSpec(item.avatarUrl, prefs.thumbSize, thumbType)) continue;
-      if (attempted.has(item.id)) continue;
+      const lastFetchedAt = specFetchedMap.get(item.id);
+      if (lastFetchedAt && now - lastFetchedAt < BOOKMARK_THUMB_TTL_MS) continue;
       missingIds.push(item.id);
     }
     if (missingIds.length === 0) return;
 
-    for (const id of missingIds) attempted.add(id);
+    for (const id of missingIds) specFetchedMap.set(id, now);
     let cancelled = false;
     const completedIds = new Set<number>();
 
@@ -1503,21 +1509,69 @@ export function AvatarExplorer() {
               chunkUpdates[item.targetId] = item.imageUrl;
             }
           }
-          for (const id of chunk) completedIds.add(id);
-          if (Object.keys(chunkUpdates).length > 0 && !cancelled) {
-            setBookmarkThumbOverrides((prev) => ({
-              ...prev,
-              [thumbSpecKey]: {
-                ...(prev[thumbSpecKey] || {}),
-                ...chunkUpdates,
-              },
-            }));
+          const completedAt = Date.now();
+          for (const id of chunk) {
+            completedIds.add(id);
+            specFetchedMap?.set(id, completedAt);
+          }
+
+          const entries = Object.entries(chunkUpdates);
+          if (entries.length > 0 && !cancelled) {
+            // Merge new URLs and evict any stale-outfit URLs cached under other resolutions
+            const prevOverrides = bookmarkThumbOverridesRef.current;
+            const nextOverrides: Record<string, Record<number, string>> = {};
+            for (const [k, v] of Object.entries(prevOverrides)) {
+              nextOverrides[k] = { ...v };
+            }
+            if (!nextOverrides[thumbSpecKey]) nextOverrides[thumbSpecKey] = {};
+
+            const nextSaved = new Map(savedMapRef.current);
+            let savedChanged = false;
+
+            for (const [idStr, newUrl] of entries) {
+              const id = Number(idStr);
+              const newHash = extractAvatarHash(newUrl);
+              nextOverrides[thumbSpecKey][id] = newUrl;
+
+              // Evict older outfit hashes from other resolution buckets & Quick-Look/3D caches
+              if (newHash) {
+                for (const otherSpec of Object.keys(nextOverrides)) {
+                  if (otherSpec === thumbSpecKey) continue;
+                  const oldUrl = nextOverrides[otherSpec][id];
+                  const oldHash = extractAvatarHash(oldUrl);
+                  if (oldUrl && oldHash && oldHash !== newHash) {
+                    delete nextOverrides[otherSpec][id];
+                    fetchedBookmarkSpecsRef.current.get(otherSpec)?.delete(id);
+                    clearQuickLookCaches(id);
+                    clearAvatar3DCache(id);
+                  }
+                }
+              }
+
+              // Keep savedMap's fallback avatarUrl synced whenever outfit hash changed (or full-body updated)
+              const existing = nextSaved.get(id);
+              if (existing) {
+                const existingHash = extractAvatarHash(existing.avatarUrl);
+                const outfitChanged = Boolean(newHash && existingHash && existingHash !== newHash);
+                if (!existing.avatarUrl || outfitChanged || (thumbType === "Avatar" && existing.avatarUrl !== newUrl)) {
+                  nextSaved.set(id, { ...existing, avatarUrl: newUrl });
+                  savedChanged = true;
+                }
+              }
+            }
+
+            bookmarkThumbOverridesRef.current = nextOverrides;
+            setBookmarkThumbOverrides(nextOverrides);
+            if (savedChanged) {
+              savedMapRef.current = nextSaved;
+              setSavedMap(nextSaved);
+              persistBookmarks(nextSaved);
+            }
           }
         }
       } catch {
-        // Release failed IDs so a later switch retries
         for (const id of missingIds) {
-          if (!completedIds.has(id)) attempted?.delete(id);
+          if (!completedIds.has(id)) specFetchedMap?.delete(id);
         }
       }
     })();
@@ -1525,10 +1579,10 @@ export function AvatarExplorer() {
     return () => {
       cancelled = true;
       for (const id of missingIds) {
-        if (!completedIds.has(id)) attempted?.delete(id);
+        if (!completedIds.has(id)) specFetchedMap?.delete(id);
       }
     };
-  }, [hydrated, prefs.thumbSize, savedMap, thumbSpecKey, thumbType, viewMode]);
+  }, [hydrated, persistBookmarks, prefs.thumbSize, savedMap, thumbSpecKey, thumbType, viewMode]);
 
   const activeBookmarkOverrides = bookmarkThumbOverrides[thumbSpecKey];
 
@@ -1774,8 +1828,8 @@ export function AvatarExplorer() {
 
       if (viewMode === "friends" && activeBranch) {
         loadBranchInitial(activeBranch.user.id, { size: patch.thumbSize, forceReload: true });
-      } else if (viewMode === "search" && searchInput.trim()) {
-        runSearch(searchInput, patch.thumbSize);
+      } else if (viewMode === "search" && (lastSearchQuery || searchInput.trim())) {
+        runSearch(lastSearchQuery || searchInput.trim(), patch.thumbSize);
       }
     }
   };
