@@ -33,10 +33,19 @@ const DEFAULT_PREFS: UserPreferences = {
   cardSize: 195,
   alwaysShowNames: false,
   hideSeen: false,
-  hideBroken: false,
+  hideBroken: true,
   sidebarOpen: true,
   cookieSessionOnly: false,
 };
+
+function isDeletedOrBlankUser(u: AvatarUser): boolean {
+  if (u.isDeleted) return true;
+  if (u.username === "Account Deleted") return true;
+  if (!u.avatarUrl) return true;
+  if (u.avatarState && u.avatarState !== "Completed") return true;
+  if (u.avatarUrl.includes("/UnapprovedImage/")) return true;
+  return false;
+}
 
 const MAX_PERSISTED_SEEN = 5000;
 
@@ -611,8 +620,17 @@ export function AvatarExplorer() {
     try {
       const rawPrefs = localStorage.getItem("roblox_studio_prefs");
       if (rawPrefs) {
-        loadedPrefs = { ...DEFAULT_PREFS, ...(JSON.parse(rawPrefs) as Partial<UserPreferences>) };
+        const parsed = JSON.parse(rawPrefs) as Partial<UserPreferences>;
+        loadedPrefs = { ...DEFAULT_PREFS, ...parsed };
+        // One-time upgrade so existing users get Hide Deleted on by default
+        if (!localStorage.getItem("roblox_hide_deleted_default_v1")) {
+          loadedPrefs = { ...loadedPrefs, hideBroken: true };
+          localStorage.setItem("roblox_hide_deleted_default_v1", "1");
+          localStorage.setItem("roblox_studio_prefs", JSON.stringify(loadedPrefs));
+        }
         setPrefs(loadedPrefs);
+      } else {
+        localStorage.setItem("roblox_hide_deleted_default_v1", "1");
       }
     } catch {
       // ignore
@@ -1089,7 +1107,7 @@ export function AvatarExplorer() {
     const q = filterText.trim().toLowerCase();
     return activeBranch.friends.filter((u) => {
       if (prefs.hideSeen && seenBeforeCurrentSet.has(u.id)) return false;
-      if (prefs.hideBroken && !u.avatarUrl) return false;
+      if (prefs.hideBroken && isDeletedOrBlankUser(u)) return false;
       if (q) {
         const hay = `${u.displayName} ${u.username} ${u.id}`.toLowerCase();
         if (!hay.includes(q)) return false;

@@ -9,6 +9,7 @@ export interface AvatarUser {
   username: string;
   displayName: string;
   hasVerifiedBadge: boolean;
+  isDeleted?: boolean;
   avatarUrl: string | null;
   avatarState?: string;
   friendsCount?: number | null;

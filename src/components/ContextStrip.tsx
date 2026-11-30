@@ -127,11 +127,11 @@ export function ContextStrip({
         <button
           type="button"
           className={`chip-btn ${hideBroken ? "active" : ""}`}
-          title="Hide blank, pending, or blocked thumbnails"
+          title="Hide deleted accounts, blocked renders, and blank thumbnails"
           onClick={onToggleHideBroken}
         >
           <ImageOff size={12} />
-          <span>Hide Blank</span>
+          <span>Hide Deleted</span>
         </button>
 
         {canLoadAll && (

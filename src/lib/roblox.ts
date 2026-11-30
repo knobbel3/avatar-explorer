@@ -292,6 +292,7 @@ interface ProfileDetail {
     combinedName?: string;
   };
   isVerified?: boolean;
+  isDeleted?: boolean;
 }
 
 async function fetchUserProfilesBatch(userIds: number[]): Promise<Map<number, Partial<AvatarUser>>> {
@@ -300,7 +301,7 @@ async function fetchUserProfilesBatch(userIds: number[]): Promise<Map<number, Pa
   const missing: number[] = [];
 
   for (const id of uniqueIds) {
-    const cached = getCached<Partial<AvatarUser>>(`profile-basic:${id}`);
+    const cached = getCached<Partial<AvatarUser>>(`profile-basic-v2:${id}`);
     if (cached) map.set(id, cached);
     else missing.push(id);
   }
@@ -313,7 +314,13 @@ async function fetchUserProfilesBatch(userIds: number[]): Promise<Map<number, Pa
           method: "POST",
           body: {
             userIds: ids,
-            fields: ["names.combinedName", "names.username", "names.displayName", "isVerified"],
+            fields: [
+              "names.combinedName",
+              "names.username",
+              "names.displayName",
+              "isVerified",
+              "isDeleted",
+            ],
           },
         }
       )
@@ -328,9 +335,10 @@ async function fetchUserProfilesBatch(userIds: number[]): Promise<Map<number, Pa
         username: detail.names?.username || "",
         displayName: detail.names?.displayName || detail.names?.combinedName || "",
         hasVerifiedBadge: Boolean(detail.isVerified),
+        isDeleted: Boolean(detail.isDeleted),
       };
       map.set(detail.userId, normalized);
-      setCached(`profile-basic:${detail.userId}`, normalized);
+      setCached(`profile-basic-v2:${detail.userId}`, normalized);
     }
   }
 
@@ -343,6 +351,7 @@ interface RobloxUserPayload {
   displayName: string;
   description?: string;
   created?: string;
+  isBanned?: boolean;
   hasVerifiedBadge?: boolean;
   errors?: Array<{ message?: string }>;
 }
@@ -472,7 +481,13 @@ interface FriendsFindResponse {
 }
 
 interface FriendsAllResponse {
-  data?: Array<{ id: number; name?: string; displayName?: string; hasVerifiedBadge?: boolean }>;
+  data?: Array<{
+    id: number;
+    name?: string;
+    displayName?: string;
+    hasVerifiedBadge?: boolean;
+    isDeleted?: boolean;
+  }>;
   errors?: Array<{ message?: string }>;
 }
 
@@ -504,7 +519,7 @@ export async function getUserFriends(params: {
   }
 
   const clampedLimit = Math.min(Math.max(limit, 1), 100);
-  const cacheKey = `friends:${mode}:${type}:${size}:${userId}:${clampedLimit}:${cursor}`;
+  const cacheKey = `friends-v2:${mode}:${type}:${size}:${userId}:${clampedLimit}:${cursor}`;
   const cached = getCached<FriendsPageResponse>(cacheKey);
   if (cached) return { ...cached, fromCache: true };
 
@@ -527,12 +542,13 @@ export async function getUserFriends(params: {
     const items = friendsRes.data.data || [];
     rawIds = items.map((f) => f.id);
     for (const f of items) {
-      if (f.name || f.displayName) {
+      if (f.name || f.displayName || f.isDeleted) {
         inlineProfiles.set(f.id, {
           id: f.id,
           username: f.name || "",
           displayName: f.displayName || f.name || "",
           hasVerifiedBadge: Boolean(f.hasVerifiedBadge),
+          isDeleted: Boolean(f.isDeleted),
         });
       }
     }
@@ -570,6 +586,7 @@ export async function getUserFriends(params: {
       username: profile.username || "",
       displayName: profile.displayName || profile.username || `User ${id}`,
       hasVerifiedBadge: Boolean(profile.hasVerifiedBadge),
+      isDeleted: Boolean(profile.isDeleted),
       avatarUrl: thumb?.imageUrl || null,
       avatarState: thumb?.state || "Unavailable",
     };
