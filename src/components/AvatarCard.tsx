@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, Check, Copy, Heart, Plus } from "lucide-react";
+import { ArrowRight, Bookmark, Check, Copy, Plus } from "lucide-react";
 import type { AvatarUser } from "@/lib/types";
 
 interface AvatarCardProps {
@@ -64,7 +64,7 @@ export function AvatarCard({
             onToggleSave(user);
           }}
         >
-          <Heart size={14} fill={isSaved ? "currentColor" : "none"} />
+          <Bookmark size={14} fill={isSaved ? "currentColor" : "none"} />
         </button>
 
         <div className="wall-scrim">

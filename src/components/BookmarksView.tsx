@@ -438,7 +438,7 @@ export function BookmarksView({
         <section className="hero-empty">
           <h2>No Bookmarked Players Yet</h2>
           <p>
-            Click the heart icon on any avatar card or inside Quick-Look while exploring friend
+            Click the bookmark icon on any avatar card or inside Quick-Look while exploring friend
             lists. Your bookmarked players will appear here with tags, notes, and in-game triage.
           </p>
           {returnLabel && (

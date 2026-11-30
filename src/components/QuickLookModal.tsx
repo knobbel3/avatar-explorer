@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import {
   ArrowRight,
+  Bookmark,
   Box,
   CheckCircle2,
   ChevronDown,
@@ -12,7 +13,6 @@ import {
   Circle,
   Copy,
   ExternalLink,
-  Heart,
   Image as ImageIcon,
   Plus,
   StickyNote,
@@ -240,10 +240,10 @@ export function QuickLookModal({
                 className={`pill-btn ${isBookmarked ? "active" : ""}`}
                 onClick={() => onToggleBookmark(userWithBestThumb)}
               >
-                <Heart
+                <Bookmark
                   size={14}
-                  color={isBookmarked ? "var(--heart)" : "currentColor"}
-                  fill={isBookmarked ? "var(--heart)" : "none"}
+                  color={isBookmarked ? "var(--bookmark)" : "currentColor"}
+                  fill={isBookmarked ? "var(--bookmark)" : "none"}
                 />
                 <span>{isBookmarked ? "Bookmarked" : "Bookmark"}</span>
               </button>

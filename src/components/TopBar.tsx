@@ -1,8 +1,8 @@
 "use client";
 
 import {
+  Bookmark,
   Contrast,
-  Heart,
   KeyRound,
   Moon,
   PanelLeft,
@@ -108,10 +108,10 @@ export function TopBar({
           title={bookmarksActive ? "Back to exploration wall" : "Open Bookmarks"}
           onClick={onToggleBookmarks}
         >
-          <Heart
+          <Bookmark
             size={14}
-            color={bookmarksCount > 0 ? "var(--heart)" : "currentColor"}
-            fill={bookmarksCount > 0 ? "var(--heart)" : "none"}
+            color={bookmarksCount > 0 ? "var(--bookmark)" : "currentColor"}
+            fill={bookmarksCount > 0 ? "var(--bookmark)" : "none"}
           />
           <span>Bookmarks</span>
           <span className="count-pill">{bookmarksCount}</span>

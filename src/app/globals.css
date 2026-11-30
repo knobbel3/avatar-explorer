@@ -15,7 +15,7 @@
   --accent-ring: rgba(129, 140, 248, 0.45);
   --success: #22c55e;
   --danger: #ef4444;
-  --heart: #f43f5e;
+  --bookmark: #f59e0b;
   --plinth-bg: radial-gradient(circle at 50% 42%, #2b3242 0%, #1b202b 100%);
   --shimmer-a: #161922;
   --shimmer-b: #222736;
@@ -38,7 +38,7 @@
   --accent-ring: rgba(79, 70, 229, 0.38);
   --success: #16a34a;
   --danger: #dc2626;
-  --heart: #e11d48;
+  --bookmark: #d97706;
   --plinth-bg: radial-gradient(circle at 50% 42%, #eef0f5 0%, #dfe3ec 100%);
   --shimmer-a: #e5e8ef;
   --shimmer-b: #f2f4f8;
@@ -766,9 +766,9 @@ textarea {
 }
 
 .save-fab.saved {
-  background: rgba(244, 63, 94, 0.22);
-  border-color: rgba(244, 63, 94, 0.65);
-  color: #fb7185;
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.7);
+  color: #fbbf24;
 }
 
 .save-fab:hover {
