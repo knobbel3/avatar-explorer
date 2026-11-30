@@ -47,6 +47,16 @@ function isDeletedOrBlankUser(u: AvatarUser): boolean {
   return false;
 }
 
+function urlMatchesThumbSpec(
+  url: string | null | undefined,
+  size: AvatarSize,
+  type: ThumbnailType
+): boolean {
+  if (!url) return false;
+  const [w, h] = size.split("x");
+  return url.toLowerCase().includes(`/${w}/${h}/${type.toLowerCase()}/`);
+}
+
 const MAX_PERSISTED_SEEN = 5000;
 
 class ClientApiError extends Error {
@@ -123,11 +133,19 @@ export function AvatarExplorer() {
   const [untaggedOnly, setUntaggedOnly] = useState(false);
   const [pinnedTags, setPinnedTags] = useState<string[]>([]);
   const [refreshingBookmarks, setRefreshingBookmarks] = useState(false);
+  const [bookmarkThumbOverrides, setBookmarkThumbOverrides] = useState<
+    Record<string, Record<number, string>>
+  >({});
 
   const galleryPaneRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const bookmarksScrollRef = useRef(0);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const fetchedBookmarkSpecsRef = useRef<Map<string, Set<number>>>(new Map());
+  const bookmarkThumbOverridesRef = useRef<Record<string, Record<number, string>>>(
+    bookmarkThumbOverrides
+  );
+  bookmarkThumbOverridesRef.current = bookmarkThumbOverrides;
   const pagePrefetchRef = useRef<Map<string, Promise<FriendsPageResponse>>>(new Map());
   const activePrefetchCountRef = useRef(0);
   const seenIdsRef = useRef<Set<number>>(seenIds);
@@ -1220,9 +1238,12 @@ export function AvatarExplorer() {
     const allIds = [...savedMap.keys()];
     if (allIds.length === 0 || refreshingBookmarks) return;
 
+    const specKey = `${thumbType}:${prefs.thumbSize}`;
     setRefreshingBookmarks(true);
     clearQuickLookCaches();
     clearAvatar3DCache();
+    fetchedBookmarkSpecsRef.current.clear();
+    setBookmarkThumbOverrides({});
     try {
       const updatedUrls = new Map<number, string>();
       for (let i = 0; i < allIds.length; i += 100) {
@@ -1246,14 +1267,20 @@ export function AvatarExplorer() {
         }
       }
 
+      const specEntries: Record<number, string> = {};
+      const attempted = new Set<number>(allIds);
+      fetchedBookmarkSpecsRef.current.set(specKey, attempted);
+
       const next = new Map(savedMapRef.current);
       for (const [id, url] of updatedUrls) {
+        specEntries[id] = url;
         const item = next.get(id);
         if (item) next.set(id, { ...item, avatarUrl: url });
       }
       savedMapRef.current = next;
       setSavedMap(next);
       persistBookmarks(next);
+      setBookmarkThumbOverrides({ [specKey]: specEntries });
       setQuickLookUser((prev) => {
         if (!prev) return prev;
         const updated = updatedUrls.get(prev.id);
@@ -1278,6 +1305,23 @@ export function AvatarExplorer() {
         setSavedMap(next);
         persistBookmarks(next);
       }
+      for (const set of fetchedBookmarkSpecsRef.current.values()) {
+        set.delete(userId);
+      }
+      setBookmarkThumbOverrides((prev) => {
+        const next: Record<string, Record<number, string>> = {};
+        for (const [k, map] of Object.entries(prev)) {
+          if (userId in map) {
+            const copy = { ...map };
+            delete copy[userId];
+            next[k] = copy;
+          } else {
+            next[k] = map;
+          }
+        }
+        next["Avatar:720x720"] = { ...(next["Avatar:720x720"] || {}), [userId]: url };
+        return next;
+      });
       setQuickLookUser((prev) => (prev && prev.id === userId ? { ...prev, avatarUrl: url } : prev));
     },
     [persistBookmarks]
@@ -1405,7 +1449,93 @@ export function AvatarExplorer() {
     [saveCurrentScroll, syncUrlState, viewMode]
   );
 
-  const allBookmarkItems = useMemo(() => [...savedMap.values()], [savedMap]);
+  const thumbSpecKey = `${thumbType}:${prefs.thumbSize}`;
+
+  // Ensure bookmarked cards always follow the active Avatar Resolution setting (352 / 420 / 720 HD / Head)
+  useEffect(() => {
+    if (!hydrated || viewMode !== "bookmarks" || savedMap.size === 0) return;
+
+    const existingOverrides = bookmarkThumbOverridesRef.current[thumbSpecKey] || {};
+    let attempted = fetchedBookmarkSpecsRef.current.get(thumbSpecKey);
+    if (!attempted) {
+      attempted = new Set<number>();
+      fetchedBookmarkSpecsRef.current.set(thumbSpecKey, attempted);
+    }
+
+    const missingIds: number[] = [];
+    for (const item of savedMap.values()) {
+      if (existingOverrides[item.id]) continue;
+      if (urlMatchesThumbSpec(item.avatarUrl, prefs.thumbSize, thumbType)) continue;
+      if (attempted.has(item.id)) continue;
+      missingIds.push(item.id);
+    }
+    if (missingIds.length === 0) return;
+
+    for (const id of missingIds) attempted.add(id);
+    let cancelled = false;
+    const completedIds = new Set<number>();
+
+    (async () => {
+      try {
+        for (let i = 0; i < missingIds.length; i += 100) {
+          if (cancelled) return;
+          const chunk = missingIds.slice(i, i + 100);
+          const res = await fetch("/api/thumbnails/avatars", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              userIds: chunk,
+              size: prefs.thumbSize,
+              type: thumbType,
+            }),
+          });
+          if (!res.ok || cancelled) continue;
+          const payload = (await res.json()) as {
+            data?: Array<{ targetId: number; state?: string; imageUrl?: string }>;
+          };
+          const chunkUpdates: Record<number, string> = {};
+          for (const item of payload.data || []) {
+            if (item.imageUrl && (!item.state || item.state === "Completed")) {
+              chunkUpdates[item.targetId] = item.imageUrl;
+            }
+          }
+          for (const id of chunk) completedIds.add(id);
+          if (Object.keys(chunkUpdates).length > 0 && !cancelled) {
+            setBookmarkThumbOverrides((prev) => ({
+              ...prev,
+              [thumbSpecKey]: {
+                ...(prev[thumbSpecKey] || {}),
+                ...chunkUpdates,
+              },
+            }));
+          }
+        }
+      } catch {
+        // Release failed IDs so a later switch retries
+        for (const id of missingIds) {
+          if (!completedIds.has(id)) attempted?.delete(id);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      for (const id of missingIds) {
+        if (!completedIds.has(id)) attempted?.delete(id);
+      }
+    };
+  }, [hydrated, prefs.thumbSize, savedMap, thumbSpecKey, thumbType, viewMode]);
+
+  const activeBookmarkOverrides = bookmarkThumbOverrides[thumbSpecKey];
+
+  const allBookmarkItems = useMemo(() => {
+    const items = [...savedMap.values()];
+    if (!activeBookmarkOverrides) return items;
+    return items.map((item) => {
+      const override = activeBookmarkOverrides[item.id];
+      return override ? { ...item, avatarUrl: override } : item;
+    });
+  }, [activeBookmarkOverrides, savedMap]);
 
   const pinnedTagsSet = useMemo(() => new Set(pinnedTags), [pinnedTags]);
 
@@ -1627,6 +1757,17 @@ export function AvatarExplorer() {
     updatePrefs(patch);
     if (patch.thumbSize && patch.thumbSize !== prefs.thumbSize) {
       pagePrefetchRef.current.clear();
+      // Reset cached branch friend lists so switching branches also uses the new resolution
+      const resetBranches = branchesRef.current.map((b) => ({
+        ...b,
+        friends: [],
+        nextCursor: null,
+        exhausted: false,
+        status: "idle" as const,
+      }));
+      branchesRef.current = resetBranches;
+      setBranches(resetBranches);
+
       if (viewMode === "friends" && activeBranch) {
         loadBranchInitial(activeBranch.user.id, { size: patch.thumbSize, forceReload: true });
       } else if (viewMode === "search" && searchInput.trim()) {
