@@ -110,21 +110,29 @@ export function AvatarExplorer() {
   const [savedMap, setSavedMap] = useState<Map<number, SavedAvatar>>(() => new Map());
 
   const [quickLookUser, setQuickLookUser] = useState<AvatarUser | null>(null);
+  const [quickLookFocusTag, setQuickLookFocusTag] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [bookmarkSearch, setBookmarkSearch] = useState("");
   const [bookmarkSort, setBookmarkSort] = useState<BookmarkSort>("newest");
-  const [bookmarkTagFilter, setBookmarkTagFilter] = useState<string | null>(null);
+  const [includeTags, setIncludeTags] = useState<string[]>([]);
+  const [excludeTags, setExcludeTags] = useState<string[]>([]);
+  const [untaggedOnly, setUntaggedOnly] = useState(false);
   const [refreshingBookmarks, setRefreshingBookmarks] = useState(false);
 
   const galleryPaneRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const bookmarksScrollRef = useRef(0);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pagePrefetchRef = useRef<Map<string, Promise<FriendsPageResponse>>>(new Map());
   const activePrefetchCountRef = useRef(0);
   const seenIdsRef = useRef<Set<number>>(seenIds);
   seenIdsRef.current = seenIds;
+
+  const savedMapRef = useRef<Map<number, SavedAvatar>>(savedMap);
+  savedMapRef.current = savedMap;
 
   const branchesRef = useRef<WorkspaceBranch[]>(branches);
   branchesRef.current = branches;
@@ -138,13 +146,33 @@ export function AvatarExplorer() {
     [branches, activeUserId]
   );
 
-  const pushToast = useCallback((message: string, tone: ToastItem["tone"] = "default") => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 2200);
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  const pushToast = useCallback(
+    (
+      message: string,
+      tone: ToastItem["tone"] = "default",
+      action?: ToastItem["action"],
+      durationMs?: number
+    ) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, message, tone, action }]);
+      const ms = durationMs ?? (action ? 5000 : 2200);
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, ms);
+      toastTimersRef.current.set(id, timer);
+    },
+    []
+  );
 
   const copyText = useCallback(
     async (text: string, label: string) => {
@@ -394,22 +422,39 @@ export function AvatarExplorer() {
     [fetchFriendsCached, recordSeenUsers, refreshAuthSession]
   );
 
-  // Save current scroll position before switching branches
+  // Save current scroll position before switching views or branches
   const saveCurrentScroll = useCallback(() => {
-    if (!activeUserId || !galleryPaneRef.current) return;
+    if (!galleryPaneRef.current) return;
     const scrollTop = galleryPaneRef.current.scrollTop;
-    setBranches((prev) =>
-      prev.map((b) => (b.user.id === activeUserId ? { ...b, scrollY: scrollTop } : b))
-    );
-  }, [activeUserId]);
+    if (viewMode === "bookmarks") {
+      bookmarksScrollRef.current = scrollTop;
+      return;
+    }
+    if (viewMode === "friends" && activeUserId) {
+      const updated = branchesRef.current.map((b) =>
+        b.user.id === activeUserId ? { ...b, scrollY: scrollTop } : b
+      );
+      branchesRef.current = updated;
+      setBranches(updated);
+    }
+  }, [activeUserId, viewMode]);
 
-  const syncUrlUser = useCallback((userId: number | null) => {
-    if (typeof window === "undefined") return;
-    const url = new URL(window.location.href);
-    if (userId) url.searchParams.set("user", String(userId));
-    else url.searchParams.delete("user");
-    window.history.replaceState({}, "", url.toString());
-  }, []);
+  const syncUrlState = useCallback(
+    (opts: { userId?: number | null; view?: "bookmarks" | null }) => {
+      if (typeof window === "undefined") return;
+      const url = new URL(window.location.href);
+      if (opts.view === "bookmarks") {
+        url.searchParams.set("view", "bookmarks");
+        url.searchParams.delete("user");
+      } else {
+        url.searchParams.delete("view");
+        if (opts.userId) url.searchParams.set("user", String(opts.userId));
+        else url.searchParams.delete("user");
+      }
+      window.history.replaceState({}, "", url.toString());
+    },
+    []
+  );
 
   // Jump immediately into a user's friend branch
   const jumpToBranch = useCallback(
@@ -418,7 +463,7 @@ export function AvatarExplorer() {
       setFilterText("");
       setViewMode("friends");
       setActiveUserId(user.id);
-      syncUrlUser(user.id);
+      syncUrlState({ userId: user.id });
 
       const exists = branchesRef.current.find((b) => b.user.id === user.id);
       const via =
@@ -460,7 +505,7 @@ export function AvatarExplorer() {
         }
       });
     },
-    [activeBranch, enrichBranchSummary, loadBranchInitial, saveCurrentScroll, syncUrlUser]
+    [activeBranch, enrichBranchSummary, loadBranchInitial, saveCurrentScroll, syncUrlState]
   );
 
   // Queue branch in sidebar without leaving current spot
@@ -600,7 +645,7 @@ export function AvatarExplorer() {
         saveCurrentScroll();
         setViewMode("search");
         setActiveUserId(null);
-        syncUrlUser(null);
+        syncUrlState({ userId: null });
         setSearchResults(users);
         warmImages(users);
       } catch (err) {
@@ -609,7 +654,7 @@ export function AvatarExplorer() {
         setSearchLoading(false);
       }
     },
-    [apiFetch, jumpToBranch, prefs.thumbSize, saveCurrentScroll, syncUrlUser]
+    [apiFetch, jumpToBranch, prefs.thumbSize, saveCurrentScroll, syncUrlState]
   );
 
   // Hydrate persistent state, migrate any legacy client cookie to HttpOnly, and restore ?user=
@@ -638,7 +683,9 @@ export function AvatarExplorer() {
       const rawSaved = localStorage.getItem("roblox_saved_avatars");
       if (rawSaved) {
         const parsed = JSON.parse(rawSaved) as SavedAvatar[];
-        setSavedMap(new Map(parsed.map((item) => [item.id, item])));
+        const map = new Map(parsed.map((item) => [item.id, item]));
+        savedMapRef.current = map;
+        setSavedMap(map);
       }
     } catch {
       // ignore
@@ -696,8 +743,17 @@ export function AvatarExplorer() {
       sessionStorage.removeItem("roblox_cookie");
     }
 
-    const urlUserParam = new URLSearchParams(window.location.search).get("user");
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlViewParam = urlParams.get("view");
+    const urlUserParam = urlParams.get("user");
     const targetId = urlUserParam && /^\d+$/.test(urlUserParam) ? Number(urlUserParam) : restoredActiveId;
+
+    if (urlViewParam === "bookmarks") {
+      setViewMode("bookmarks");
+      if (restoredActiveId && restoredBranches.some((b) => b.user.id === restoredActiveId)) {
+        setActiveUserId(restoredActiveId);
+      }
+    }
 
     (async () => {
       let currentSession = await refreshAuthSession();
@@ -721,7 +777,7 @@ export function AvatarExplorer() {
         }
       }
 
-      if (targetId && targetId > 0) {
+      if (urlViewParam !== "bookmarks" && targetId && targetId > 0) {
         const found = restoredBranches.find((b) => b.user.id === targetId);
         const seedUser: AvatarUser = found?.user || {
           id: targetId,
@@ -781,49 +837,122 @@ export function AvatarExplorer() {
     }
   }, []);
 
-  const toggleSaveUser = useCallback(
-    (user: AvatarUser) => {
-      setSavedMap((prev) => {
-        const next = new Map(prev);
-        if (next.has(user.id)) {
-          next.delete(user.id);
-          pushToast(`Removed @${user.username || user.id}`);
-        } else {
-          next.set(user.id, {
-            id: user.id,
-            username: user.username,
-            displayName: user.displayName,
-            avatarUrl: user.avatarUrl,
-            savedAt: Date.now(),
-            tags: [],
-            note: "",
-          });
-          pushToast(`Bookmarked @${user.username || user.id}`, "success");
-        }
-        persistBookmarks(next);
-        return next;
-      });
+  const openQuickLook = useCallback((user: AvatarUser, focusTag = false) => {
+    setQuickLookFocusTag(focusTag);
+    setQuickLookUser(user);
+  }, []);
+
+  const restoreRemovedBookmarks = useCallback(
+    (removed: SavedAvatar[]) => {
+      if (removed.length === 0) return;
+      const next = new Map(savedMapRef.current);
+      for (const item of removed) {
+        next.set(item.id, item);
+      }
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
+      pushToast(
+        removed.length === 1
+          ? `Restored @${removed[0].username || removed[0].id}`
+          : `Restored ${removed.length} bookmarks`,
+        "success"
+      );
     },
     [persistBookmarks, pushToast]
   );
 
+  const removeBookmarksWithUndo = useCallback(
+    (ids: number[], customLabel?: string) => {
+      const removed: SavedAvatar[] = [];
+      const next = new Map(savedMapRef.current);
+      for (const id of ids) {
+        const existing = next.get(id);
+        if (existing) {
+          removed.push(existing);
+          next.delete(id);
+        }
+      }
+      if (removed.length === 0) return;
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
+
+      const msg =
+        customLabel ??
+        (removed.length === 1
+          ? `Removed @${removed[0].username || removed[0].id}`
+          : `Removed ${removed.length} bookmarks`);
+      pushToast(msg, "default", {
+        label: "Undo",
+        onClick: () => restoreRemovedBookmarks(removed),
+      });
+    },
+    [persistBookmarks, pushToast, restoreRemovedBookmarks]
+  );
+
+  const toggleSaveUser = useCallback(
+    (user: AvatarUser) => {
+      if (savedMapRef.current.has(user.id)) {
+        removeBookmarksWithUndo([user.id]);
+        return;
+      }
+      const next = new Map(savedMapRef.current);
+      next.set(user.id, {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        avatarUrl: user.avatarUrl,
+        savedAt: Date.now(),
+        tags: [],
+        note: "",
+      });
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
+      pushToast(`Bookmarked @${user.username || user.id}`, "success", {
+        label: "Tag",
+        onClick: () => openQuickLook(user, true),
+      });
+    },
+    [openQuickLook, persistBookmarks, pushToast, removeBookmarksWithUndo]
+  );
+
   const updateBookmarkMeta = useCallback(
     (user: AvatarUser, patch: { tags?: string[]; note?: string }) => {
-      setSavedMap((prev) => {
-        const next = new Map(prev);
-        const existing = next.get(user.id) || {
-          id: user.id,
-          username: user.username,
-          displayName: user.displayName,
-          avatarUrl: user.avatarUrl,
-          savedAt: Date.now(),
-          tags: [],
-          note: "",
-        };
-        next.set(user.id, { ...existing, ...patch });
-        persistBookmarks(next);
-        return next;
-      });
+      const next = new Map(savedMapRef.current);
+      const existing = next.get(user.id) || {
+        id: user.id,
+        username: user.username,
+        displayName: user.displayName,
+        avatarUrl: user.avatarUrl,
+        savedAt: Date.now(),
+        tags: [],
+        note: "",
+      };
+      next.set(user.id, { ...existing, ...patch });
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
+    },
+    [persistBookmarks]
+  );
+
+  const handleToggleItemTag = useCallback(
+    (id: number, rawTag: string) => {
+      const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!clean) return;
+      const next = new Map(savedMapRef.current);
+      const item = next.get(id);
+      if (!item) return;
+      const tags = item.tags || [];
+      const nextTags = tags.includes(clean)
+        ? tags.filter((t) => t !== clean)
+        : [...tags, clean];
+      next.set(id, { ...item, tags: nextTags });
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
     },
     [persistBookmarks]
   );
@@ -832,20 +961,40 @@ export function AvatarExplorer() {
     (ids: number[], rawTag: string) => {
       const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
       if (!clean || ids.length === 0) return;
-      setSavedMap((prev) => {
-        const next = new Map(prev);
-        for (const id of ids) {
-          const item = next.get(id);
-          if (!item) continue;
-          const tags = item.tags || [];
-          if (!tags.includes(clean)) {
-            next.set(id, { ...item, tags: [...tags, clean] });
-          }
+      const next = new Map(savedMapRef.current);
+      for (const id of ids) {
+        const item = next.get(id);
+        if (!item) continue;
+        const tags = item.tags || [];
+        if (!tags.includes(clean)) {
+          next.set(id, { ...item, tags: [...tags, clean] });
         }
-        persistBookmarks(next);
-        return next;
-      });
+      }
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
       pushToast(`Tagged ${ids.length} player${ids.length === 1 ? "" : "s"} with #${clean}`, "success");
+    },
+    [persistBookmarks, pushToast]
+  );
+
+  const handleBulkRemoveTag = useCallback(
+    (ids: number[], rawTag: string) => {
+      const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!clean || ids.length === 0) return;
+      const next = new Map(savedMapRef.current);
+      for (const id of ids) {
+        const item = next.get(id);
+        if (!item) continue;
+        const tags = item.tags || [];
+        if (tags.includes(clean)) {
+          next.set(id, { ...item, tags: tags.filter((t) => t !== clean) });
+        }
+      }
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
+      pushToast(`Removed #${clean} from ${ids.length} player${ids.length === 1 ? "" : "s"}`);
     },
     [persistBookmarks, pushToast]
   );
@@ -853,13 +1002,77 @@ export function AvatarExplorer() {
   const handleBulkRemove = useCallback(
     (ids: number[]) => {
       if (ids.length === 0) return;
-      setSavedMap((prev) => {
-        const next = new Map(prev);
-        for (const id of ids) next.delete(id);
-        persistBookmarks(next);
-        return next;
-      });
-      pushToast(`Removed ${ids.length} bookmark${ids.length === 1 ? "" : "s"}`);
+      removeBookmarksWithUndo(ids);
+    },
+    [removeBookmarksWithUndo]
+  );
+
+  const handleClearAllBookmarks = useCallback(() => {
+    const allIds = [...savedMapRef.current.keys()];
+    if (allIds.length === 0) return;
+    setIncludeTags([]);
+    setExcludeTags([]);
+    setUntaggedOnly(false);
+    removeBookmarksWithUndo(
+      allIds,
+      `Cleared all ${allIds.length} bookmark${allIds.length === 1 ? "" : "s"}`
+    );
+  }, [removeBookmarksWithUndo]);
+
+  const handleRenameTagGlobally = useCallback(
+    (oldTag: string, rawNewTag: string) => {
+      const newTag = rawNewTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!newTag || newTag === oldTag) return;
+      let merged = false;
+      let touched = 0;
+      const next = new Map(savedMapRef.current);
+      for (const [id, item] of next) {
+        const tags = item.tags || [];
+        if (tags.includes(newTag)) merged = true;
+        if (!tags.includes(oldTag)) continue;
+        touched += 1;
+        const replaced = tags.map((t) => (t === oldTag ? newTag : t));
+        next.set(id, { ...item, tags: [...new Set(replaced)] });
+      }
+      if (touched === 0) return;
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
+      setIncludeTags((prev) =>
+        prev.includes(oldTag)
+          ? [...new Set(prev.map((t) => (t === oldTag ? newTag : t)))]
+          : prev
+      );
+      setExcludeTags((prev) =>
+        prev.includes(oldTag)
+          ? [...new Set(prev.map((t) => (t === oldTag ? newTag : t)))]
+          : prev
+      );
+      pushToast(
+        merged ? `Merged #${oldTag} into #${newTag}` : `Renamed #${oldTag} to #${newTag}`,
+        "success"
+      );
+    },
+    [persistBookmarks, pushToast]
+  );
+
+  const handleDeleteTagGlobally = useCallback(
+    (tag: string) => {
+      let touched = 0;
+      const next = new Map(savedMapRef.current);
+      for (const [id, item] of next) {
+        const tags = item.tags || [];
+        if (!tags.includes(tag)) continue;
+        touched += 1;
+        next.set(id, { ...item, tags: tags.filter((t) => t !== tag) });
+      }
+      if (touched === 0) return;
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
+      setIncludeTags((prev) => prev.filter((t) => t !== tag));
+      setExcludeTags((prev) => prev.filter((t) => t !== tag));
+      pushToast(`Deleted #${tag} from ${touched} bookmark${touched === 1 ? "" : "s"}`);
     },
     [persistBookmarks, pushToast]
   );
@@ -935,15 +1148,14 @@ export function AvatarExplorer() {
         }
       }
 
-      setSavedMap((prev) => {
-        const next = new Map(prev);
-        for (const [id, url] of updatedUrls) {
-          const item = next.get(id);
-          if (item) next.set(id, { ...item, avatarUrl: url });
-        }
-        persistBookmarks(next);
-        return next;
-      });
+      const next = new Map(savedMapRef.current);
+      for (const [id, url] of updatedUrls) {
+        const item = next.get(id);
+        if (item) next.set(id, { ...item, avatarUrl: url });
+      }
+      savedMapRef.current = next;
+      setSavedMap(next);
+      persistBookmarks(next);
       pushToast(`Refreshed ${updatedUrls.size} avatar render${updatedUrls.size === 1 ? "" : "s"}`, "success");
     } catch {
       pushToast("Failed to refresh renders", "error");
@@ -952,10 +1164,106 @@ export function AvatarExplorer() {
     }
   }, [persistBookmarks, prefs.thumbSize, pushToast, refreshingBookmarks, savedMap, thumbType]);
 
+  const handleClearTagFilters = useCallback(() => {
+    setIncludeTags([]);
+    setExcludeTags([]);
+    setUntaggedOnly(false);
+  }, []);
+
+  const handleToggleUntaggedOnly = useCallback(() => {
+    setUntaggedOnly((prev) => {
+      const next = !prev;
+      if (next) {
+        setIncludeTags([]);
+        setExcludeTags([]);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleCycleTagFilter = useCallback(
+    (tag: string, forceExclude = false) => {
+      setUntaggedOnly(false);
+      const isInc = includeTags.includes(tag);
+      const isExc = excludeTags.includes(tag);
+
+      if (forceExclude) {
+        if (isExc) {
+          setExcludeTags((prev) => prev.filter((t) => t !== tag));
+        } else {
+          setIncludeTags((prev) => prev.filter((t) => t !== tag));
+          setExcludeTags((prev) => [...prev, tag]);
+        }
+        return;
+      }
+
+      if (isInc) {
+        setIncludeTags((prev) => prev.filter((t) => t !== tag));
+        setExcludeTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]));
+      } else if (isExc) {
+        setExcludeTags((prev) => prev.filter((t) => t !== tag));
+      } else {
+        setIncludeTags((prev) => [...prev, tag]);
+      }
+    },
+    [excludeTags, includeTags]
+  );
+
+  const handleOpenBookmarksRoot = useCallback(() => {
+    if (viewMode === "bookmarks") {
+      if (includeTags.length > 0 || excludeTags.length > 0 || untaggedOnly) {
+        setIncludeTags([]);
+        setExcludeTags([]);
+        setUntaggedOnly(false);
+        requestAnimationFrame(() => {
+          if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
+        });
+      }
+      return;
+    }
+    saveCurrentScroll();
+    setViewMode("bookmarks");
+    syncUrlState({ view: "bookmarks" });
+    requestAnimationFrame(() => {
+      if (galleryPaneRef.current) {
+        galleryPaneRef.current.scrollTop = bookmarksScrollRef.current;
+      }
+    });
+  }, [
+    excludeTags.length,
+    includeTags.length,
+    saveCurrentScroll,
+    syncUrlState,
+    untaggedOnly,
+    viewMode,
+  ]);
+
+  const handleSelectSidebarTag = useCallback(
+    (tag: string) => {
+      if (viewMode !== "bookmarks") {
+        saveCurrentScroll();
+        setViewMode("bookmarks");
+        syncUrlState({ view: "bookmarks" });
+      }
+      setIncludeTags([tag]);
+      setExcludeTags([]);
+      setUntaggedOnly(false);
+      requestAnimationFrame(() => {
+        if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
+      });
+    },
+    [saveCurrentScroll, syncUrlState, viewMode]
+  );
+
   const handleToggleBookmarksView = useCallback(() => {
     if (viewMode === "bookmarks") {
+      saveCurrentScroll();
       if (activeBranch) {
         setViewMode("friends");
+        syncUrlState({ userId: activeBranch.user.id });
+        if (activeBranch.friends.length === 0 && activeBranch.status !== "loading") {
+          loadBranchInitial(activeBranch.user.id);
+        }
         requestAnimationFrame(() => {
           if (galleryPaneRef.current) {
             galleryPaneRef.current.scrollTop = activeBranch.scrollY || 0;
@@ -963,15 +1271,26 @@ export function AvatarExplorer() {
         });
       } else {
         setViewMode(searchResults.length > 0 ? "search" : "empty");
+        syncUrlState({ userId: null });
       }
       return;
     }
     saveCurrentScroll();
     setViewMode("bookmarks");
+    syncUrlState({ view: "bookmarks" });
     requestAnimationFrame(() => {
-      if (galleryPaneRef.current) galleryPaneRef.current.scrollTop = 0;
+      if (galleryPaneRef.current) {
+        galleryPaneRef.current.scrollTop = bookmarksScrollRef.current;
+      }
     });
-  }, [activeBranch, saveCurrentScroll, searchResults.length, viewMode]);
+  }, [
+    activeBranch,
+    loadBranchInitial,
+    saveCurrentScroll,
+    searchResults.length,
+    syncUrlState,
+    viewMode,
+  ]);
 
   const allBookmarkItems = useMemo(() => [...savedMap.values()], [savedMap]);
 
@@ -987,16 +1306,27 @@ export function AvatarExplorer() {
       .map(([tag, count]) => ({ tag, count }));
   }, [allBookmarkItems]);
 
+  const activeSingleTag =
+    includeTags.length === 1 && excludeTags.length === 0 && !untaggedOnly
+      ? includeTags[0]
+      : null;
+
   const filteredBookmarks = useMemo(() => {
     const q = bookmarkSearch.trim().toLowerCase();
     const list = allBookmarkItems.filter((item) => {
-      if (bookmarkTagFilter === "__untagged__") {
-        if (item.tags && item.tags.length > 0) return false;
-      } else if (bookmarkTagFilter && !(item.tags || []).includes(bookmarkTagFilter)) {
-        return false;
+      const tags = item.tags || [];
+      if (untaggedOnly) {
+        if (tags.length > 0) return false;
+      } else {
+        if (includeTags.length > 0 && !includeTags.every((t) => tags.includes(t))) {
+          return false;
+        }
+        if (excludeTags.length > 0 && excludeTags.some((t) => tags.includes(t))) {
+          return false;
+        }
       }
       if (q) {
-        const hay = `${item.displayName} ${item.username} ${item.id} ${(item.tags || []).join(" ")} ${item.note || ""}`.toLowerCase();
+        const hay = `${item.displayName} ${item.username} ${item.id} ${tags.join(" ")} ${item.note || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1011,7 +1341,7 @@ export function AvatarExplorer() {
     });
 
     return list;
-  }, [allBookmarkItems, bookmarkSearch, bookmarkSort, bookmarkTagFilter]);
+  }, [allBookmarkItems, bookmarkSearch, bookmarkSort, excludeTags, includeTags, untaggedOnly]);
 
   const handleCloseBranch = useCallback(
     (userId: number) => {
@@ -1021,15 +1351,21 @@ export function AvatarExplorer() {
 
       if (activeUserId === userId) {
         if (remaining.length > 0) {
-          jumpToBranch(remaining[remaining.length - 1].user);
+          if (viewMode === "bookmarks") {
+            setActiveUserId(remaining[remaining.length - 1].user.id);
+          } else {
+            jumpToBranch(remaining[remaining.length - 1].user);
+          }
         } else {
           setActiveUserId(null);
-          setViewMode(searchResults.length > 0 ? "search" : "empty");
-          syncUrlUser(null);
+          if (viewMode !== "bookmarks") {
+            setViewMode(searchResults.length > 0 ? "search" : "empty");
+            syncUrlState({ userId: null });
+          }
         }
       }
     },
-    [activeUserId, jumpToBranch, searchResults.length, syncUrlUser]
+    [activeUserId, jumpToBranch, searchResults.length, syncUrlState, viewMode]
   );
 
   const handleClearInactiveBranches = useCallback(() => {
@@ -1099,6 +1435,7 @@ export function AvatarExplorer() {
         (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
 
       if (e.key === "Escape") {
+        setQuickLookFocusTag(false);
         setQuickLookUser(null);
         setAccountOpen(false);
         setSettingsOpen(false);
@@ -1110,10 +1447,10 @@ export function AvatarExplorer() {
       if (quickLookUser) {
         if (e.key === "ArrowLeft" && quickLookIndex > 0) {
           e.preventDefault();
-          setQuickLookUser(displayedUsers[quickLookIndex - 1]);
+          openQuickLook(displayedUsers[quickLookIndex - 1], false);
         } else if (e.key === "ArrowRight" && quickLookIndex >= 0 && quickLookIndex < displayedUsers.length - 1) {
           e.preventDefault();
-          setQuickLookUser(displayedUsers[quickLookIndex + 1]);
+          openQuickLook(displayedUsers[quickLookIndex + 1], false);
         }
         return;
       }
@@ -1124,12 +1461,23 @@ export function AvatarExplorer() {
       } else if (e.key === "/") {
         e.preventDefault();
         document.querySelector<HTMLInputElement>(".omnibox input")?.focus();
+      } else if (e.key.toLowerCase() === "b" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        handleToggleBookmarksView();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [displayedUsers, prefs.sidebarOpen, quickLookIndex, quickLookUser, updatePrefs]);
+  }, [
+    displayedUsers,
+    handleToggleBookmarksView,
+    openQuickLook,
+    prefs.sidebarOpen,
+    quickLookIndex,
+    quickLookUser,
+    updatePrefs,
+  ]);
 
   const handleAuthVerified = (nextSession: AuthSessionResponse, sessionOnly: boolean) => {
     setAuthSession(nextSession);
@@ -1206,8 +1554,14 @@ export function AvatarExplorer() {
       <div className="shell-body">
         <ExplorationSidebar
           open={prefs.sidebarOpen}
+          viewMode={viewMode}
           branches={branches}
           activeUserId={activeUserId}
+          bookmarksCount={savedMap.size}
+          tags={allBookmarkTags}
+          activeSingleTag={activeSingleTag}
+          onOpenBookmarks={handleOpenBookmarksRoot}
+          onSelectBookmarkTag={handleSelectSidebarTag}
           onSelectBranch={(userId) => {
             const target = branches.find((b) => b.user.id === userId);
             if (target) jumpToBranch(target.user);
@@ -1217,34 +1571,6 @@ export function AvatarExplorer() {
         />
 
         <main ref={galleryPaneRef} className="gallery-pane">
-          {viewMode === "friends" && activeBranch && (
-            <ContextStrip
-              user={activeBranch.user}
-              loadedCount={activeBranch.friends.length}
-              visibleCount={displayedUsers.length}
-              filterText={filterText}
-              hideSeen={prefs.hideSeen}
-              hideBroken={prefs.hideBroken}
-              seenTotal={seenIds.size}
-              canLoadAll={
-                !activeBranch.exhausted &&
-                (activeBranch.user.friendsCount == null || activeBranch.user.friendsCount <= 200)
-              }
-              loadingAll={loadingAll}
-              onFilterChange={setFilterText}
-              onToggleHideSeen={() => updatePrefs({ hideSeen: !prefs.hideSeen })}
-              onResetSeen={() => {
-                persistSeen(new Set());
-                setBranches((prev) => prev.map((b) => ({ ...b, seenSnapshotIds: [] })));
-                pushToast("Cleared seen avatar history");
-              }}
-              onToggleHideBroken={() => updatePrefs({ hideBroken: !prefs.hideBroken })}
-              onLoadAll={handleLoadAll}
-              onInspectSeed={() => setQuickLookUser(activeBranch.user)}
-              onCopyText={copyText}
-            />
-          )}
-
           {errorText && (
             <div className="error-banner">
               <span>{errorText}</span>
@@ -1259,7 +1585,7 @@ export function AvatarExplorer() {
           )}
 
           {viewMode === "empty" && !searchLoading && (
-            <section className="hero-empty">
+            <section className="hero-empty view-fade-in">
               <h2>Obsidian Avatar Discovery Studio</h2>
               <p>
                 Search a starting player, scan crisp full-body renders on an infinite wall, and{" "}
@@ -1295,6 +1621,9 @@ export function AvatarExplorer() {
                   <kbd>[</kbd> Sidebar
                 </span>
                 <span>
+                  <kbd>B</kbd> Bookmarks
+                </span>
+                <span>
                   <kbd>Middle-click</kbd> Queue Branch
                 </span>
                 <span>
@@ -1311,50 +1640,68 @@ export function AvatarExplorer() {
               allTags={allBookmarkTags}
               searchQuery={bookmarkSearch}
               sortBy={bookmarkSort}
-              activeTag={bookmarkTagFilter}
+              includeTags={includeTags}
+              excludeTags={excludeTags}
+              untaggedOnly={untaggedOnly}
               cardSize={prefs.cardSize}
               alwaysShowNames={prefs.alwaysShowNames}
               queuedIds={queuedIdsSet}
               refreshing={refreshingBookmarks}
-              returnLabel={
-                activeBranch
-                  ? activeBranch.user.username
-                    ? `@${activeBranch.user.username}`
-                    : activeBranch.user.displayName
-                  : null
-              }
-              onReturnToBranch={handleToggleBookmarksView}
               onSearchChange={setBookmarkSearch}
               onSortChange={setBookmarkSort}
-              onTagFilterChange={setBookmarkTagFilter}
+              onCycleTagFilter={handleCycleTagFilter}
+              onToggleUntaggedOnly={handleToggleUntaggedOnly}
+              onClearTagFilters={handleClearTagFilters}
+              onRenameTagGlobally={handleRenameTagGlobally}
+              onDeleteTagGlobally={handleDeleteTagGlobally}
+              onToggleItemTag={handleToggleItemTag}
               onRefreshRenders={handleRefreshBookmarkRenders}
-              onQuickLook={setQuickLookUser}
+              onQuickLook={(u) => openQuickLook(u, false)}
               onQueueBranch={queueBranch}
               onJumpBranch={(u) => jumpToBranch(u)}
               onCopyText={copyText}
-              onRemove={(id) => {
-                setSavedMap((prev) => {
-                  const next = new Map(prev);
-                  next.delete(id);
-                  persistBookmarks(next);
-                  return next;
-                });
-                pushToast("Removed bookmark");
-              }}
-              onClearAll={() => {
-                setSavedMap(new Map());
-                localStorage.removeItem("roblox_saved_avatars");
-                setBookmarkTagFilter(null);
-                pushToast("Cleared all bookmarks");
-              }}
+              onRemove={(id) => removeBookmarksWithUndo([id])}
+              onClearAll={handleClearAllBookmarks}
               onBulkAddTag={handleBulkAddTag}
+              onBulkRemoveTag={handleBulkRemoveTag}
               onBulkQueue={handleBulkQueue}
               onBulkRemove={handleBulkRemove}
             />
           )}
 
           {((viewMode !== "empty" && viewMode !== "bookmarks") || searchLoading) && (
-            <>
+            <div
+              key={viewMode === "friends" ? `friends-${activeUserId}` : viewMode}
+              className="view-fade-in"
+            >
+              {viewMode === "friends" && activeBranch && (
+                <ContextStrip
+                  user={activeBranch.user}
+                  loadedCount={activeBranch.friends.length}
+                  visibleCount={displayedUsers.length}
+                  filterText={filterText}
+                  hideSeen={prefs.hideSeen}
+                  hideBroken={prefs.hideBroken}
+                  seenTotal={seenIds.size}
+                  canLoadAll={
+                    !activeBranch.exhausted &&
+                    (activeBranch.user.friendsCount == null || activeBranch.user.friendsCount <= 200)
+                  }
+                  loadingAll={loadingAll}
+                  onFilterChange={setFilterText}
+                  onToggleHideSeen={() => updatePrefs({ hideSeen: !prefs.hideSeen })}
+                  onResetSeen={() => {
+                    persistSeen(new Set());
+                    setBranches((prev) => prev.map((b) => ({ ...b, seenSnapshotIds: [] })));
+                    pushToast("Cleared seen avatar history");
+                  }}
+                  onToggleHideBroken={() => updatePrefs({ hideBroken: !prefs.hideBroken })}
+                  onLoadAll={handleLoadAll}
+                  onInspectSeed={() => openQuickLook(activeBranch.user, false)}
+                  onCopyText={copyText}
+                />
+              )}
+
               <section
                 className="avatar-wall"
                 style={{
@@ -1374,7 +1721,7 @@ export function AvatarExplorer() {
                       isSaved={savedMap.has(user.id)}
                       isQueued={queuedIdsSet.has(user.id)}
                       alwaysShowNames={prefs.alwaysShowNames}
-                      onQuickLook={setQuickLookUser}
+                      onQuickLook={(u) => openQuickLook(u, false)}
                       onToggleSave={toggleSaveUser}
                       onQueueBranch={queueBranch}
                       onJumpBranch={(u) => jumpToBranch(u)}
@@ -1403,7 +1750,7 @@ export function AvatarExplorer() {
                         : ""}
                 </div>
               )}
-            </>
+            </div>
           )}
         </main>
       </div>
@@ -1415,14 +1762,18 @@ export function AvatarExplorer() {
         hasNext={quickLookIndex >= 0 && quickLookIndex < displayedUsers.length - 1}
         bookmark={quickLookUser ? savedMap.get(quickLookUser.id) || null : null}
         existingTags={allBookmarkTags.map((t) => t.tag)}
+        autoFocusTag={quickLookFocusTag}
         isQueued={quickLookUser ? queuedIdsSet.has(quickLookUser.id) : false}
-        onClose={() => setQuickLookUser(null)}
+        onClose={() => {
+          setQuickLookFocusTag(false);
+          setQuickLookUser(null);
+        }}
         onStepPrev={() => {
-          if (quickLookIndex > 0) setQuickLookUser(displayedUsers[quickLookIndex - 1]);
+          if (quickLookIndex > 0) openQuickLook(displayedUsers[quickLookIndex - 1], false);
         }}
         onStepNext={() => {
           if (quickLookIndex >= 0 && quickLookIndex < displayedUsers.length - 1) {
-            setQuickLookUser(displayedUsers[quickLookIndex + 1]);
+            openQuickLook(displayedUsers[quickLookIndex + 1], false);
           }
         }}
         onToggleBookmark={toggleSaveUser}
@@ -1431,12 +1782,13 @@ export function AvatarExplorer() {
         onJumpBranch={(u) => jumpToBranch(u)}
         onCopyText={copyText}
         onOpenAccount={() => {
+          setQuickLookFocusTag(false);
           setQuickLookUser(null);
           setAccountOpen(true);
         }}
       />
 
-      <ToastHost toasts={toasts} />
+      <ToastHost toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

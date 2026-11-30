@@ -2,15 +2,16 @@
 
 import { useEffect, useState } from "react";
 import {
-  ArrowLeft,
   ArrowRight,
   Check,
   CheckSquare,
   Copy,
   Filter,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
+  Settings2,
   Square,
   StickyNote,
   Tag,
@@ -25,16 +26,21 @@ interface BookmarksViewProps {
   allTags: Array<{ tag: string; count: number }>;
   searchQuery: string;
   sortBy: BookmarkSort;
-  activeTag: string | null;
+  includeTags: string[];
+  excludeTags: string[];
+  untaggedOnly: boolean;
   cardSize: number;
   alwaysShowNames: boolean;
   queuedIds: Set<number>;
   refreshing: boolean;
-  returnLabel: string | null;
-  onReturnToBranch: () => void;
   onSearchChange: (val: string) => void;
   onSortChange: (val: BookmarkSort) => void;
-  onTagFilterChange: (tag: string | null) => void;
+  onCycleTagFilter: (tag: string, forceExclude?: boolean) => void;
+  onToggleUntaggedOnly: () => void;
+  onClearTagFilters: () => void;
+  onRenameTagGlobally: (oldTag: string, newTag: string) => void;
+  onDeleteTagGlobally: (tag: string) => void;
+  onToggleItemTag: (id: number, tag: string) => void;
   onRefreshRenders: () => void;
   onQuickLook: (user: AvatarUser) => void;
   onQueueBranch: (user: AvatarUser) => void;
@@ -43,6 +49,7 @@ interface BookmarksViewProps {
   onRemove: (id: number) => void;
   onClearAll: () => void;
   onBulkAddTag: (ids: number[], tag: string) => void;
+  onBulkRemoveTag: (ids: number[], tag: string) => void;
   onBulkQueue: (users: AvatarUser[]) => void;
   onBulkRemove: (ids: number[]) => void;
 }
@@ -63,16 +70,21 @@ export function BookmarksView({
   allTags,
   searchQuery,
   sortBy,
-  activeTag,
+  includeTags,
+  excludeTags,
+  untaggedOnly,
   cardSize,
   alwaysShowNames,
   queuedIds,
   refreshing,
-  returnLabel,
-  onReturnToBranch,
   onSearchChange,
   onSortChange,
-  onTagFilterChange,
+  onCycleTagFilter,
+  onToggleUntaggedOnly,
+  onClearTagFilters,
+  onRenameTagGlobally,
+  onDeleteTagGlobally,
+  onToggleItemTag,
   onRefreshRenders,
   onQuickLook,
   onQueueBranch,
@@ -81,6 +93,7 @@ export function BookmarksView({
   onRemove,
   onClearAll,
   onBulkAddTag,
+  onBulkRemoveTag,
   onBulkQueue,
   onBulkRemove,
 }: BookmarksViewProps) {
@@ -89,7 +102,15 @@ export function BookmarksView({
   const [bulkTagDraft, setBulkTagDraft] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
 
-  // Drop deleted IDs from selection
+  // Tag Manager popover state
+  const [manageTagsOpen, setManageTagsOpen] = useState(false);
+  const [editingTag, setEditingTag] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
+  // Inline card Quick-Tag popover state
+  const [quickTagCardId, setQuickTagCardId] = useState<number | null>(null);
+  const [cardTagDraft, setCardTagDraft] = useState("");
+
   useEffect(() => {
     const valid = new Set(allItems.map((i) => i.id));
     setSelectedIds((prev) => {
@@ -103,16 +124,20 @@ export function BookmarksView({
     });
   }, [allItems]);
 
-  // Auto-reset two-step Clear confirmation
   useEffect(() => {
     if (!confirmClear) return;
     const t = setTimeout(() => setConfirmClear(false), 4000);
     return () => clearTimeout(t);
   }, [confirmClear]);
 
+  useEffect(() => {
+    if (allTags.length === 0) setManageTagsOpen(false);
+  }, [allTags.length]);
+
   const untaggedCount = allItems.filter((i) => !i.tags || i.tags.length === 0).length;
   const selectedList = allItems.filter((i) => selectedIds.has(i.id));
   const selectedIdArray = selectedList.map((i) => i.id);
+  const hasAnyTagFilter = includeTags.length > 0 || excludeTags.length > 0 || untaggedOnly;
 
   const toggleSelectId = (id: number) => {
     setSelectedIds((prev) => {
@@ -157,22 +182,41 @@ export function BookmarksView({
     onCopyText(lines, `${target.length} username${target.length === 1 ? "" : "s"}`);
   };
 
+  const handleCommitRename = (oldTag: string) => {
+    const trimmed = renameDraft.trim().replace(/^#+/, "").toLowerCase();
+    if (trimmed && trimmed !== oldTag) {
+      onRenameTagGlobally(oldTag, trimmed);
+    }
+    setEditingTag(null);
+    setRenameDraft("");
+  };
+
+  const handleAddCardTag = (e: React.FormEvent, itemId: number) => {
+    e.preventDefault();
+    const clean = cardTagDraft.trim().replace(/^#+/, "").toLowerCase();
+    if (!clean) return;
+    const item = allItems.find((i) => i.id === itemId);
+    if (!item?.tags?.includes(clean)) {
+      onToggleItemTag(itemId, clean);
+    }
+    setCardTagDraft("");
+  };
+
   return (
-    <div className="bookmarks-view">
+    <div className="bookmarks-view view-fade-in">
+      {quickTagCardId !== null && (
+        <div
+          className="popover-backdrop"
+          onClick={() => {
+            setQuickTagCardId(null);
+            setCardTagDraft("");
+          }}
+        />
+      )}
+
       <section className="bookmarks-toolbar">
         <div className="bookmarks-toolbar-top">
           <div className="bookmarks-title-group">
-            {returnLabel && (
-              <button
-                type="button"
-                className="chip-btn"
-                title={`Return to ${returnLabel}`}
-                onClick={onReturnToBranch}
-              >
-                <ArrowLeft size={12} />
-                <span>{returnLabel}</span>
-              </button>
-            )}
             <h2 className="bookmarks-heading">Bookmarks</h2>
             <span className="context-count">
               {filteredItems.length !== allItems.length
@@ -232,6 +276,7 @@ export function BookmarksView({
               onClick={() => {
                 setSelectMode((v) => !v);
                 setSelectedIds(new Set());
+                setQuickTagCardId(null);
               }}
             >
               <CheckSquare size={12} />
@@ -253,7 +298,11 @@ export function BookmarksView({
               <button
                 type="button"
                 className={`chip-btn ${confirmClear ? "danger" : ""}`}
-                title={confirmClear ? "Click again to permanently clear all bookmarks" : "Clear all bookmarks"}
+                title={
+                  confirmClear
+                    ? "Click again to permanently clear all bookmarks"
+                    : "Clear all bookmarks"
+                }
                 onClick={() => {
                   if (confirmClear) {
                     setConfirmClear(false);
@@ -278,34 +327,147 @@ export function BookmarksView({
               <Tag size={12} color="var(--muted)" style={{ flexShrink: 0 }} />
               <button
                 type="button"
-                className={`tag-pill ${activeTag === null ? "active" : ""}`}
-                onClick={() => onTagFilterChange(null)}
+                className={`tag-pill ${!hasAnyTagFilter ? "active" : ""}`}
+                onClick={onClearTagFilters}
               >
                 <span>All</span>
                 <span className="tag-pill-count">{allItems.length}</span>
               </button>
-              {allTags.map(({ tag, count }) => (
-                <button
-                  key={tag}
-                  type="button"
-                  className={`tag-pill ${activeTag === tag ? "active" : ""}`}
-                  onClick={() => onTagFilterChange(activeTag === tag ? null : tag)}
-                >
-                  <span>#{tag}</span>
-                  <span className="tag-pill-count">{count}</span>
-                </button>
-              ))}
+
+              {allTags.map(({ tag, count }) => {
+                const isInc = includeTags.includes(tag);
+                const isExc = excludeTags.includes(tag);
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`tag-pill ${isInc ? "active" : ""} ${isExc ? "excluded" : ""}`}
+                    title="Click to include · Click again or right-click to exclude"
+                    onClick={() => onCycleTagFilter(tag, false)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      onCycleTagFilter(tag, true);
+                    }}
+                  >
+                    <span>
+                      {isExc ? "−" : isInc ? "+" : "#"}
+                      {tag}
+                    </span>
+                    <span className="tag-pill-count">{count}</span>
+                  </button>
+                );
+              })}
+
               {untaggedCount > 0 && (
                 <button
                   type="button"
-                  className={`tag-pill ${activeTag === "__untagged__" ? "active" : ""}`}
-                  onClick={() =>
-                    onTagFilterChange(activeTag === "__untagged__" ? null : "__untagged__")
-                  }
+                  className={`tag-pill ${untaggedOnly ? "active" : ""}`}
+                  onClick={onToggleUntaggedOnly}
                 >
                   <span>Untagged</span>
                   <span className="tag-pill-count">{untaggedCount}</span>
                 </button>
+              )}
+
+              {hasAnyTagFilter && (
+                <button type="button" className="tag-pill clear" onClick={onClearTagFilters}>
+                  <X size={11} />
+                  <span>Reset</span>
+                </button>
+              )}
+            </div>
+
+            <div className="tag-manager-anchor">
+              <button
+                type="button"
+                className={`chip-btn ${manageTagsOpen ? "active" : ""}`}
+                title="Rename, merge, or delete tags globally"
+                onClick={() => {
+                  setManageTagsOpen((v) => !v);
+                  setEditingTag(null);
+                }}
+              >
+                <Settings2 size={12} />
+                <span>Manage Tags</span>
+              </button>
+
+              {manageTagsOpen && (
+                <>
+                  <div className="popover-backdrop" onClick={() => setManageTagsOpen(false)} />
+                  <div className="tag-manager-popover" role="dialog" aria-label="Manage tags">
+                    <div className="popover-row">
+                      <span className="popover-label">Manage Tags ({allTags.length})</span>
+                      <button
+                        type="button"
+                        className="sidebar-clear-btn"
+                        onClick={() => setManageTagsOpen(false)}
+                      >
+                        Done
+                      </button>
+                    </div>
+                    <p className="tag-manager-hint">
+                      Renaming a tag to an existing tag merges them automatically.
+                    </p>
+                    <div className="tag-manager-list">
+                      {allTags.map(({ tag, count }) => (
+                        <div key={tag} className="tag-manager-row">
+                          {editingTag === tag ? (
+                            <form
+                              className="tag-rename-form"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleCommitRename(tag);
+                              }}
+                            >
+                              <input
+                                type="text"
+                                value={renameDraft}
+                                autoFocus
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Escape") {
+                                    setEditingTag(null);
+                                    setRenameDraft("");
+                                  }
+                                }}
+                              />
+                              <button type="submit" className="chip-btn active">
+                                <Check size={12} />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <span className="tag-manager-name">
+                                #{tag} <span className="tag-pill-count">({count})</span>
+                              </span>
+                              <div className="tag-manager-actions">
+                                <button
+                                  type="button"
+                                  className="sidebar-clear-btn"
+                                  title={`Rename #${tag}`}
+                                  onClick={() => {
+                                    setEditingTag(tag);
+                                    setRenameDraft(tag);
+                                  }}
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="sidebar-clear-btn danger-text"
+                                  title={`Delete #${tag} from all bookmarks`}
+                                  onClick={() => onDeleteTagGlobally(tag)}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
               )}
             </div>
           </div>
@@ -314,70 +476,101 @@ export function BookmarksView({
 
       {selectMode && (
         <section className="bulk-bar">
-          <div className="bulk-bar-left">
-            <button
-              type="button"
-              className="chip-btn"
-              onClick={handleToggleSelectAllVisible}
-            >
-              {allVisibleSelected ? <CheckSquare size={12} /> : <Square size={12} />}
-              <span>{allVisibleSelected ? "Deselect visible" : "Select visible"}</span>
-            </button>
-            <span className="context-count">{selectedIdArray.length} selected</span>
-          </div>
-
-          <div className="bulk-bar-actions">
-            <form className="bulk-tag-form" onSubmit={handleApplyBulkTag}>
-              <input
-                type="text"
-                value={bulkTagDraft}
-                onChange={(e) => setBulkTagDraft(e.target.value)}
-                placeholder="Add tag to selected..."
-                disabled={selectedIdArray.length === 0}
-              />
-              <button
-                type="submit"
-                className="chip-btn"
-                disabled={selectedIdArray.length === 0 || !bulkTagDraft.trim()}
-              >
-                <Tag size={12} />
-                <span>Tag</span>
+          <div className="bulk-bar-row">
+            <div className="bulk-bar-left">
+              <button type="button" className="chip-btn" onClick={handleToggleSelectAllVisible}>
+                {allVisibleSelected ? <CheckSquare size={12} /> : <Square size={12} />}
+                <span>{allVisibleSelected ? "Deselect visible" : "Select visible"}</span>
               </button>
-            </form>
+              <span className="context-count">{selectedIdArray.length} selected</span>
+            </div>
 
-            <button
-              type="button"
-              className="chip-btn"
-              disabled={selectedList.length === 0}
-              onClick={() => onBulkQueue(selectedList.map(toAvatarUser))}
-            >
-              <Plus size={12} />
-              <span>Queue Friends</span>
-            </button>
+            <div className="bulk-bar-actions">
+              <form className="bulk-tag-form" onSubmit={handleApplyBulkTag}>
+                <input
+                  type="text"
+                  value={bulkTagDraft}
+                  onChange={(e) => setBulkTagDraft(e.target.value)}
+                  placeholder="New tag for selected..."
+                  disabled={selectedIdArray.length === 0}
+                />
+                <button
+                  type="submit"
+                  className="chip-btn"
+                  disabled={selectedIdArray.length === 0 || !bulkTagDraft.trim()}
+                >
+                  <Plus size={12} />
+                  <span>Add</span>
+                </button>
+              </form>
 
-            <button
-              type="button"
-              className="chip-btn"
-              disabled={selectedList.length === 0}
-              onClick={handleCopyVisible}
-            >
-              <Copy size={12} />
-              <span>Copy @</span>
-            </button>
+              <button
+                type="button"
+                className="chip-btn"
+                disabled={selectedList.length === 0}
+                onClick={() => onBulkQueue(selectedList.map(toAvatarUser))}
+              >
+                <Plus size={12} />
+                <span>Queue Friends</span>
+              </button>
 
-            <button
-              type="button"
-              className="chip-btn danger"
-              disabled={selectedIdArray.length === 0}
-              onClick={() => {
-                onBulkRemove(selectedIdArray);
-                setSelectedIds(new Set());
-              }}
-            >
-              <Trash2 size={12} />
-              <span>Remove</span>
-            </button>
+              <button
+                type="button"
+                className="chip-btn"
+                disabled={selectedList.length === 0}
+                onClick={handleCopyVisible}
+              >
+                <Copy size={12} />
+                <span>Copy @</span>
+              </button>
+
+              <button
+                type="button"
+                className="chip-btn danger"
+                disabled={selectedIdArray.length === 0}
+                onClick={() => {
+                  onBulkRemove(selectedIdArray);
+                  setSelectedIds(new Set());
+                }}
+              >
+                <Trash2 size={12} />
+                <span>Remove</span>
+              </button>
+            </div>
           </div>
+
+          {allTags.length > 0 && selectedList.length > 0 && (
+            <div className="bulk-existing-tags">
+              <span className="context-count" style={{ fontSize: "0.72rem" }}>
+                Toggle tag on selected:
+              </span>
+              {allTags.map(({ tag }) => {
+                const countWithTag = selectedList.filter((i) => (i.tags || []).includes(tag)).length;
+                const allHave = countWithTag === selectedList.length;
+                const someHave = countWithTag > 0 && !allHave;
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    className={`tag-pill ${allHave ? "active" : ""} ${someHave ? "partial" : ""}`}
+                    title={
+                      allHave
+                        ? `Remove #${tag} from selected`
+                        : `Add #${tag} to all selected`
+                    }
+                    onClick={() => {
+                      if (allHave) onBulkRemoveTag(selectedIdArray, tag);
+                      else onBulkAddTag(selectedIdArray, tag);
+                    }}
+                  >
+                    <span>
+                      {allHave ? "✓ " : someHave ? "◐ " : "+ "}#{tag}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -386,25 +579,19 @@ export function BookmarksView({
           <h2>No Bookmarked Players Yet</h2>
           <p>
             Click the bookmark icon on any avatar card or inside Quick-Look while exploring friend
-            lists. Organize your bookmarks with custom tags and notes.
+            lists. Organize your bookmarks with flexible tags and notes.
           </p>
-          {returnLabel && (
-            <button type="button" className="pill-btn primary" onClick={onReturnToBranch}>
-              <ArrowLeft size={14} />
-              <span>Return to {returnLabel}</span>
-            </button>
-          )}
         </section>
       ) : filteredItems.length === 0 ? (
         <section className="hero-empty">
           <h2>No Matching Bookmarks</h2>
-          <p>No bookmarked players match your current search or tag filter.</p>
+          <p>No bookmarked players match your current search or tag filters.</p>
           <button
             type="button"
             className="pill-btn"
             onClick={() => {
               onSearchChange("");
-              onTagFilterChange(null);
+              onClearTagFilters();
             }}
           >
             Reset Filters
@@ -424,12 +611,13 @@ export function BookmarksView({
             const isSelected = selectedIds.has(item.id);
             const isQueued = queuedIds.has(item.id);
             const tags = item.tags || [];
+            const isQuickTagOpen = quickTagCardId === item.id;
             const hasFooter = alwaysShowNames || tags.length > 0 || Boolean(item.note);
 
             return (
               <article
                 key={item.id}
-                className={`wall-card${isSelected ? " bookmark-selected" : ""}`}
+                className={`wall-card${isSelected ? " bookmark-selected" : ""}${isQuickTagOpen ? " tag-popover-open" : ""}`}
               >
                 <div
                   className="wall-plinth"
@@ -453,7 +641,7 @@ export function BookmarksView({
                     <div className="wall-placeholder">No render</div>
                   )}
 
-                  {selectMode && (
+                  {selectMode ? (
                     <button
                       type="button"
                       className={`select-badge${isSelected ? " selected" : ""}`}
@@ -464,6 +652,20 @@ export function BookmarksView({
                       }}
                     >
                       {isSelected && <Check size={13} />}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`quick-tag-fab${isQuickTagOpen ? " active" : ""}`}
+                      title="Quick-edit tags"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setCardTagDraft("");
+                        setQuickTagCardId(isQuickTagOpen ? null : item.id);
+                      }}
+                    >
+                      <Tag size={12} />
+                      <Plus size={10} />
                     </button>
                   )}
 
@@ -524,6 +726,54 @@ export function BookmarksView({
                   )}
                 </div>
 
+                {isQuickTagOpen && (
+                  <div
+                    className="card-quick-tag-popover"
+                    role="dialog"
+                    aria-label="Quick edit tags"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <form
+                      className="card-quick-tag-form"
+                      onSubmit={(e) => handleAddCardTag(e, item.id)}
+                    >
+                      <input
+                        type="text"
+                        value={cardTagDraft}
+                        autoFocus
+                        placeholder="Add tag (Enter)..."
+                        onChange={(e) => setCardTagDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            setQuickTagCardId(null);
+                            setCardTagDraft("");
+                          }
+                        }}
+                      />
+                    </form>
+
+                    {allTags.length > 0 && (
+                      <div className="card-quick-tag-chips">
+                        {allTags.map(({ tag }) => {
+                          const has = tags.includes(tag);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              className={`tag-pill ${has ? "active" : ""}`}
+                              onClick={() => onToggleItemTag(item.id, tag)}
+                            >
+                              <span>
+                                {has ? "✓ " : ""}#{tag}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {hasFooter && (
                   <div className="bookmark-card-footer">
                     {alwaysShowNames && (
@@ -539,16 +789,32 @@ export function BookmarksView({
 
                     {tags.length > 0 && (
                       <div className="bookmark-card-tags">
-                        {tags.map((t) => (
+                        {tags.map((t) => {
+                          const isInc = includeTags.includes(t);
+                          return (
+                            <button
+                              key={t}
+                              type="button"
+                              className={`mini-tag ${isInc ? "active" : ""}`}
+                              onClick={() => onCycleTagFilter(t, false)}
+                            >
+                              #{t}
+                            </button>
+                          );
+                        })}
+                        {!selectMode && (
                           <button
-                            key={t}
                             type="button"
-                            className={`mini-tag ${activeTag === t ? "active" : ""}`}
-                            onClick={() => onTagFilterChange(activeTag === t ? null : t)}
+                            className="mini-tag add-more"
+                            title="Add or edit tags"
+                            onClick={() => {
+                              setCardTagDraft("");
+                              setQuickTagCardId(isQuickTagOpen ? null : item.id);
+                            }}
                           >
-                            #{t}
+                            +
                           </button>
-                        ))}
+                        )}
                       </div>
                     )}
 

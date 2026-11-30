@@ -1,9 +1,14 @@
 "use client";
 
-import { Check, AlertCircle, Sparkles } from "lucide-react";
+import { AlertCircle, Check, Sparkles } from "lucide-react";
 import type { ToastItem } from "@/lib/types";
 
-export function ToastHost({ toasts }: { toasts: ToastItem[] }) {
+interface ToastHostProps {
+  toasts: ToastItem[];
+  onDismiss: (id: string) => void;
+}
+
+export function ToastHost({ toasts, onDismiss }: ToastHostProps) {
   if (toasts.length === 0) return null;
 
   return (
@@ -14,6 +19,18 @@ export function ToastHost({ toasts }: { toasts: ToastItem[] }) {
           {t.tone === "error" && <AlertCircle size={14} color="var(--danger)" />}
           {(!t.tone || t.tone === "default") && <Sparkles size={14} color="var(--accent-hover)" />}
           <span>{t.message}</span>
+          {t.action && (
+            <button
+              type="button"
+              className="toast-action-btn"
+              onClick={() => {
+                t.action?.onClick();
+                onDismiss(t.id);
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
         </div>
       ))}
     </div>

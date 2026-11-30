@@ -121,6 +121,10 @@ export interface ToastItem {
   id: string;
   message: string;
   tone?: "default" | "success" | "error";
+  action?: {
+    label: string;
+    onClick: () => void;
+  };
 }
 
 export interface Vec3 {

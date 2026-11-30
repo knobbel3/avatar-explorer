@@ -102,20 +102,22 @@ export function TopBar({
       </form>
 
       <div className="topbar-right">
-        <button
-          type="button"
-          className={`pill-btn ${bookmarksActive ? "active" : ""}`}
-          title={bookmarksActive ? "Back to exploration wall" : "Open Bookmarks"}
-          onClick={onToggleBookmarks}
-        >
-          <Bookmark
-            size={14}
-            color={bookmarksCount > 0 ? "var(--bookmark)" : "currentColor"}
-            fill={bookmarksCount > 0 ? "var(--bookmark)" : "none"}
-          />
-          <span>Bookmarks</span>
-          <span className="count-pill">{bookmarksCount}</span>
-        </button>
+        {!prefs.sidebarOpen && (
+          <button
+            type="button"
+            className={`pill-btn ${bookmarksActive ? "active" : ""}`}
+            title={bookmarksActive ? "Back to exploration wall (B)" : "Open Bookmarks (B)"}
+            onClick={onToggleBookmarks}
+          >
+            <Bookmark
+              size={14}
+              color={bookmarksCount > 0 ? "var(--bookmark)" : "currentColor"}
+              fill={bookmarksCount > 0 ? "var(--bookmark)" : "none"}
+            />
+            <span>Bookmarks</span>
+            <span className="count-pill">{bookmarksCount}</span>
+          </button>
+        )}
 
         <button
           type="button"

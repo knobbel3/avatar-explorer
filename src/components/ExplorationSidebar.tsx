@@ -1,12 +1,19 @@
 "use client";
 
-import { X } from "lucide-react";
+import { useState } from "react";
+import { Bookmark, ChevronDown, ChevronRight, Hash, X } from "lucide-react";
 import type { WorkspaceBranch } from "@/lib/types";
 
 interface ExplorationSidebarProps {
   open: boolean;
+  viewMode: "empty" | "search" | "friends" | "bookmarks";
   branches: WorkspaceBranch[];
   activeUserId: number | null;
+  bookmarksCount: number;
+  tags: Array<{ tag: string; count: number }>;
+  activeSingleTag: string | null;
+  onOpenBookmarks: () => void;
+  onSelectBookmarkTag: (tag: string) => void;
   onSelectBranch: (userId: number) => void;
   onCloseBranch: (userId: number) => void;
   onClearInactive: () => void;
@@ -14,16 +21,90 @@ interface ExplorationSidebarProps {
 
 export function ExplorationSidebar({
   open,
+  viewMode,
   branches,
   activeUserId,
+  bookmarksCount,
+  tags,
+  activeSingleTag,
+  onOpenBookmarks,
+  onSelectBookmarkTag,
   onSelectBranch,
   onCloseBranch,
   onClearInactive,
 }: ExplorationSidebarProps) {
+  const [tagsExpanded, setTagsExpanded] = useState(true);
+
   if (!open) return null;
 
+  const isBookmarksRootActive = viewMode === "bookmarks" && !activeSingleTag;
+
   return (
-    <aside className="sidebar" aria-label="Exploration branches and queue">
+    <aside className="sidebar" aria-label="Workspace navigation">
+      <div className="sidebar-pinned">
+        <div
+          role="button"
+          tabIndex={0}
+          className={`pinned-nav-row ${isBookmarksRootActive ? "active" : ""}`}
+          title="Open Bookmarks (B)"
+          onClick={onOpenBookmarks}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onOpenBookmarks();
+            }
+          }}
+        >
+          <span className="pinned-nav-left">
+            <Bookmark
+              size={15}
+              color={bookmarksCount > 0 ? "var(--bookmark)" : "currentColor"}
+              fill={bookmarksCount > 0 ? "var(--bookmark)" : "none"}
+            />
+            <span>Bookmarks</span>
+          </span>
+
+          <span className="pinned-nav-right">
+            <span className="count-pill">{bookmarksCount}</span>
+            {tags.length > 0 && (
+              <button
+                type="button"
+                className="pinned-chevron-btn"
+                title={tagsExpanded ? "Collapse tags" : "Expand tags"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTagsExpanded((v) => !v);
+                }}
+              >
+                {tagsExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </button>
+            )}
+          </span>
+        </div>
+
+        {tags.length > 0 && tagsExpanded && (
+          <div className="sidebar-tags-list">
+            {tags.map(({ tag, count }) => {
+              const isTagActive = viewMode === "bookmarks" && activeSingleTag === tag;
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`sidebar-tag-row ${isTagActive ? "active" : ""}`}
+                  onClick={() => onSelectBookmarkTag(tag)}
+                >
+                  <span className="sidebar-tag-left">
+                    <Hash size={12} />
+                    <span>{tag}</span>
+                  </span>
+                  <span className="sidebar-tag-count">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       <div className="sidebar-header">
         <span className="sidebar-title">Branches & Queue ({branches.length})</span>
         {branches.length > 1 && (
@@ -41,7 +122,7 @@ export function ExplorationSidebar({
           </div>
         ) : (
           branches.map((branch) => {
-            const isActive = branch.user.id === activeUserId;
+            const isActive = viewMode === "friends" && branch.user.id === activeUserId;
             const loadedCount = branch.friends.length;
             const totalCount = branch.user.friendsCount;
             const countLabel =

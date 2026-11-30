@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Bookmark,
@@ -27,6 +27,7 @@ interface QuickLookModalProps {
   hasNext: boolean;
   bookmark: SavedAvatar | null;
   existingTags: string[];
+  autoFocusTag?: boolean;
   isQueued: boolean;
   onClose: () => void;
   onStepPrev: () => void;
@@ -52,6 +53,7 @@ export function QuickLookModal({
   hasNext,
   bookmark,
   existingTags,
+  autoFocusTag,
   isQueued,
   onClose,
   onStepPrev,
@@ -69,10 +71,35 @@ export function QuickLookModal({
   const [details, setDetails] = useState<AvatarDetailsResponse | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
+  const tagInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setTagDraft("");
   }, [user?.id]);
+
+  useEffect(() => {
+    if (user && bookmark && autoFocusTag) {
+      requestAnimationFrame(() => tagInputRef.current?.focus());
+    }
+  }, [user, bookmark, autoFocusTag]);
+
+  // Press 'T' in Quick-Look to focus the tag box directly
+  useEffect(() => {
+    if (!user) return;
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (e.key.toLowerCase() === "t" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!bookmark) {
+          onToggleBookmark(user);
+        }
+        requestAnimationFrame(() => tagInputRef.current?.focus());
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [user, bookmark, onToggleBookmark]);
 
   // Instant 720x720 HD render upgrade without blocking modal open
   useEffect(() => {
@@ -327,10 +354,11 @@ export function QuickLookModal({
                     </span>
                   ))}
                   <input
+                    ref={tagInputRef}
                     type="text"
                     className="ql-tag-input"
                     value={tagDraft}
-                    placeholder="+ Add tag (Enter)"
+                    placeholder="+ Add tag (Enter · T to focus)"
                     onChange={(e) => setTagDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === ",") {
