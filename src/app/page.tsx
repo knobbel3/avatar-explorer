@@ -1,5 +1,5 @@
-import { AvatarExplorer } from "@/components/AvatarExplorer";
+import { StudioHub } from "@/components/StudioHub";
 
 export default function HomePage() {
-  return <AvatarExplorer />;
+  return <StudioHub />;
 }

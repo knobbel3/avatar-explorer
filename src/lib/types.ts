@@ -148,3 +148,141 @@ export interface Avatar3DManifestResponse {
   mtlText: string | null;
   doubleSidedMaterials: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Multi-Workspace Studio, Outfits & Wardrobe Schemas
+// ---------------------------------------------------------------------------
+
+export interface CompactBranchRecord {
+  user: AvatarUser;
+  viaUsername?: string;
+  addedAt: number;
+}
+
+export interface CompactWorkspaceState {
+  activeUserId: number | null;
+  branches: CompactBranchRecord[];
+}
+
+export interface OutfitItemAdjustment {
+  position?: Vec3;
+  rotation?: Vec3;
+  scale?: Vec3;
+  order?: number;
+}
+
+export interface OutfitAssetEntry {
+  assetId: number;
+  assetType: string;
+  meta?: OutfitItemAdjustment;
+  cached?: {
+    name: string;
+    creatorName: string | null;
+    price: number | null;
+    isOffSale: boolean | null;
+    thumbnailUrl: string | null;
+    priceCheckedAt: number;
+  };
+}
+
+export interface OutfitBodyColors {
+  head: string;
+  torso: string;
+  leftArm: string;
+  rightArm: string;
+  leftLeg: string;
+  rightLeg: string;
+}
+
+export interface OutfitScales {
+  height: number;
+  width: number;
+  head: number;
+  depth: number;
+  proportion: number;
+  bodyType: number;
+}
+
+export interface OutfitRecipe {
+  rigType: "R6" | "R15";
+  bodyColors: OutfitBodyColors;
+  scales: OutfitScales;
+  items: OutfitAssetEntry[];
+}
+
+export interface OutfitRevision {
+  savedAt: number;
+  recipe: OutfitRecipe;
+  thumbnailDataUrl?: string | null;
+}
+
+export interface CustomOutfit {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  favorite: boolean;
+  tags: string[];
+  note: string;
+  thumbnailDataUrl: string | null;
+  thumbnailMode: "front-auto" | "custom-angle" | "roblox-2d";
+  recipe: OutfitRecipe;
+  source?: {
+    kind: "player" | "player-outfit" | "remix" | "scratch" | "share-code" | "json";
+    userId?: number;
+    username?: string;
+    robloxOutfitId?: number;
+    parentOutfitId?: string;
+  };
+  revisions: OutfitRevision[];
+}
+
+export interface OutfitDraft {
+  name: string;
+  linkedOutfitId: string | null;
+  dirty: boolean;
+  updatedAt: number;
+  recipe: OutfitRecipe;
+}
+
+export type WardrobeSlotGroup =
+  | "hair"
+  | "hat"
+  | "face"
+  | "back"
+  | "accessories"
+  | "classic-clothing"
+  | "layered-clothing"
+  | "bundles";
+
+export interface SavedWardrobeItem {
+  key: string; // "Asset:<id>" | "Bundle:<id>"
+  id: number;
+  itemType: "Asset" | "Bundle";
+  name: string;
+  assetType: string;
+  slotGroup: WardrobeSlotGroup;
+  creatorName: string | null;
+  price: number | null;
+  isOffSale: boolean | null;
+  thumbnailUrl: string | null;
+  catalogUrl: string;
+  savedAt: number;
+  priceCheckedAt: number;
+  favorite: boolean;
+  tags: string[];
+  note: string;
+}
+
+export interface StudioBackupPayload {
+  schema: "roblox-avatar-studio-backup";
+  version: 1;
+  exportedAt: number;
+  prefs: UserPreferences;
+  pinnedTags: string[];
+  pinnedOutfitTags: string[];
+  pinnedWardrobeTags: string[];
+  bookmarks: SavedAvatar[];
+  outfits: CustomOutfit[];
+  wardrobeItems: SavedWardrobeItem[];
+}

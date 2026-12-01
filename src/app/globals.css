@@ -103,7 +103,7 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 /* Omnibox Search */
@@ -111,8 +111,9 @@ textarea {
   position: relative;
   display: flex;
   align-items: center;
-  flex: 1 1 380px;
-  max-width: 520px;
+  flex: 1 1 240px;
+  min-width: 160px;
+  max-width: 500px;
 }
 
 .omnibox-icon {
@@ -164,6 +165,7 @@ textarea {
   align-items: center;
   gap: 6px;
   position: relative;
+  flex-shrink: 0;
 }
 
 /* Buttons & Icon Pills */
@@ -2607,4 +2609,212 @@ kbd {
   background: var(--accent);
   border-color: transparent;
   color: #fff;
+}
+
+
+/* ============================================================================
+   Global Studio Brand, Workspace Switcher & Simplified "/" Menu
+   ============================================================================ */
+
+.topbar-spacer {
+  flex: 1 1 auto;
+}
+
+.studio-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px 0 6px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.studio-brand:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.studio-brand.on-hub {
+  border-color: transparent;
+  background: transparent;
+  padding-left: 2px;
+  pointer-events: none;
+}
+
+.studio-brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.workspace-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 0.79rem;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.workspace-tab:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.workspace-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  font-weight: 600;
+}
+
+@media (max-width: 720px) {
+  .studio-brand:not(.on-hub) .studio-brand-text {
+    display: none;
+  }
+
+  .studio-brand:not(.on-hub) {
+    padding: 0 6px;
+  }
+}
+
+/* Centered Compact Workspace Menu ("/") */
+.hub-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 20px;
+}
+
+.hub-menu {
+  width: 100%;
+  max-width: 720px;
+  margin: auto;
+}
+
+.hub-workspaces-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.ws-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px 18px;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease;
+}
+
+.ws-card.ready:hover {
+  border-color: var(--ws-accent, var(--accent));
+  background: var(--surface-hover);
+  transform: translateY(-1px);
+}
+
+.ws-card.soon {
+  opacity: 0.66;
+}
+
+.ws-card-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ws-accent, var(--accent)) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ws-accent, var(--accent)) 32%, transparent);
+  color: var(--ws-accent, var(--accent));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ws-card-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ws-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ws-card-title {
+  font-size: 0.94rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ws-card-arrow {
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: color 0.14s ease, transform 0.14s ease;
+}
+
+.ws-card.ready:hover .ws-card-arrow {
+  color: var(--ws-accent, var(--accent));
+  transform: translate(1px, -1px);
+}
+
+.ws-soon-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.67rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.ws-card-desc {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.42;
 }
