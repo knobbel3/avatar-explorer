@@ -1703,6 +1703,41 @@ kbd {
   gap: 6px;
 }
 
+.stage-engine-toggle {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(9, 10, 13, 0.68);
+  backdrop-filter: blur(8px);
+}
+
+.stage-engine-toggle button {
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 0.7rem;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.stage-engine-toggle button:hover {
+  color: #fff;
+}
+
+.stage-engine-toggle button.active {
+  background: var(--accent);
+  color: #fff;
+}
+
 .stage-mini-btn {
   width: 28px;
   height: 28px;

@@ -150,6 +150,8 @@ export function AvatarExplorer() {
   const bookmarksScrollRef = useRef(explorerMemoryRef.current.bookmarksScrollY);
   const activePrefetchCountRef = useRef(0);
   const handledSearchKeyRef = useRef<string | null>(null);
+  const enrichedUsersRef = useRef<Set<number>>(new Set());
+  const inFlightBranchLoadsRef = useRef<Set<number>>(new Set());
 
   // Keep in-memory session synced so navigating away to "/" and back preserves state
   useEffect(() => {
@@ -235,13 +237,17 @@ export function AvatarExplorer() {
 
   const enrichBranchSummary = useCallback(
     (userId: number, size = prefs.thumbSize) => {
+      if (enrichedUsersRef.current.has(userId)) return;
+      enrichedUsersRef.current.add(userId);
       apiFetch<AvatarUser>(`/api/users/${userId}?size=${encodeURIComponent(size)}`)
         .then((summary) => {
           setBranches((prev) =>
             prev.map((b) => (b.user.id === userId ? { ...b, user: { ...b.user, ...summary } } : b))
           );
         })
-        .catch(() => {});
+        .catch(() => {
+          enrichedUsersRef.current.delete(userId);
+        });
     },
     [apiFetch, prefs.thumbSize, setBranches]
   );
@@ -250,11 +256,17 @@ export function AvatarExplorer() {
     async (userId: number) => {
       if (activePrefetchCountRef.current >= 2) return;
       if (authSessionRef.current.status !== "authenticated") return;
+      const existing = branchesRef.current.find((b) => b.user.id === userId);
+      if (!existing || existing.status !== "idle" || existing.exhausted || existing.friends.length > 0) {
+        return;
+      }
 
       activePrefetchCountRef.current += 1;
       setBranches((prev) =>
         prev.map((b) =>
-          b.user.id === userId && b.friends.length === 0 ? { ...b, status: "prefetching" } : b
+          b.user.id === userId && b.status === "idle" && b.friends.length === 0
+            ? { ...b, status: "prefetching" }
+            : b
         )
       );
 
@@ -278,36 +290,47 @@ export function AvatarExplorer() {
       } catch {
         setBranches((prev) =>
           prev.map((b) =>
-            b.user.id === userId && b.friends.length === 0 ? { ...b, status: "idle" } : b
+            b.user.id === userId && b.status === "prefetching" && b.friends.length === 0
+              ? { ...b, status: "idle" }
+              : b
           )
         );
       } finally {
         activePrefetchCountRef.current -= 1;
       }
     },
-    [authSessionRef, fetchFriendsCached, setBranches]
+    [authSessionRef, branchesRef, fetchFriendsCached, setBranches]
   );
 
   const loadBranchInitial = useCallback(
     async (userId: number, opts?: { size?: AvatarSize; forceReload?: boolean }) => {
       setErrorText("");
       const existing = branchesRef.current.find((b) => b.user.id === userId);
-      if (existing && existing.friends.length > 0 && !opts?.forceReload) {
-        if (!existing.seenSnapshotIds) {
-          const snap = [...seenIdsRef.current];
-          setBranches((prev) =>
-            prev.map((b) => (b.user.id === userId ? { ...b, seenSnapshotIds: snap } : b))
-          );
+      const alreadyLoaded = Boolean(
+        existing && (existing.friends.length > 0 || existing.status === "ready" || existing.exhausted)
+      );
+      if (existing && !opts?.forceReload) {
+        if (inFlightBranchLoadsRef.current.has(userId)) return;
+        if (alreadyLoaded) {
+          if (!existing.seenSnapshotIds) {
+            const snap = [...seenIdsRef.current];
+            setBranches((prev) =>
+              prev.map((b) => (b.user.id === userId ? { ...b, seenSnapshotIds: snap } : b))
+            );
+          }
+          if (existing.friends.length > 0) {
+            recordSeenUsers(existing.friends);
+          }
+          if (existing.nextCursor) {
+            fetchFriendsCached(userId, existing.nextCursor, opts)
+              .then((next) => warmImages(next.friends || []))
+              .catch(() => {});
+          }
+          return;
         }
-        recordSeenUsers(existing.friends);
-        if (existing.nextCursor) {
-          fetchFriendsCached(userId, existing.nextCursor, opts)
-            .then((next) => warmImages(next.friends || []))
-            .catch(() => {});
-        }
-        return;
       }
 
+      inFlightBranchLoadsRef.current.add(userId);
       const seenSnap = [...seenIdsRef.current];
       setBranches((prev) =>
         prev.map((b) =>
@@ -353,6 +376,8 @@ export function AvatarExplorer() {
           setAccountOpen(true);
           void refreshAuthSession();
         }
+      } finally {
+        inFlightBranchLoadsRef.current.delete(userId);
       }
     },
     [
@@ -413,7 +438,10 @@ export function AvatarExplorer() {
       if (opts.userId) url.searchParams.set("user", String(opts.userId));
       else url.searchParams.delete("user");
     }
-    window.history.replaceState({}, "", url.toString());
+    const nextHref = url.toString();
+    if (nextHref !== window.location.href) {
+      window.history.replaceState({}, "", nextHref);
+    }
   }, []);
 
   const jumpToBranch = useCallback(
@@ -692,13 +720,15 @@ export function AvatarExplorer() {
     if (userParam && /^\d+$/.test(userParam)) {
       const targetId = Number(userParam);
       const currentLoaded = branchesRef.current.find((b) => b.user.id === targetId);
-      if (
-        viewMode === "friends" &&
-        activeUserId === targetId &&
+      const isBranchSettledOrActive = Boolean(
         currentLoaded &&
-        currentLoaded.friends.length > 0 &&
-        !isNewNavigation
-      ) {
+          (currentLoaded.friends.length > 0 ||
+            currentLoaded.status === "ready" ||
+            currentLoaded.status === "loading" ||
+            currentLoaded.status === "error" ||
+            currentLoaded.exhausted)
+      );
+      if (viewMode === "friends" && activeUserId === targetId && isBranchSettledOrActive) {
         return;
       }
       const seedUser: AvatarUser = currentLoaded?.user || {
@@ -714,7 +744,11 @@ export function AvatarExplorer() {
 
     // No explicit query params: restore active in-memory session or cold-boot activeUserId
     if (viewMode === "friends" && activeBranch) {
-      if (activeBranch.friends.length === 0 && activeBranch.status !== "loading") {
+      if (
+        activeBranch.friends.length === 0 &&
+        activeBranch.status === "idle" &&
+        !activeBranch.exhausted
+      ) {
         void loadBranchInitial(activeBranch.user.id);
       } else {
         requestAnimationFrame(() => {
@@ -763,7 +797,11 @@ export function AvatarExplorer() {
       if (activeBranch) {
         setViewMode("friends");
         syncUrlState({ userId: activeBranch.user.id });
-        if (activeBranch.friends.length === 0 && activeBranch.status !== "loading") {
+        if (
+          activeBranch.friends.length === 0 &&
+          activeBranch.status === "idle" &&
+          !activeBranch.exhausted
+        ) {
           void loadBranchInitial(activeBranch.user.id);
         }
         requestAnimationFrame(() => {

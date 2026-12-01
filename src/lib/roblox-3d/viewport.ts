@@ -55,78 +55,89 @@ export async function createRoblox3DViewport(
 
   throwIfAborted(signal);
 
-  // 1. Fetch OBJ and MTL text (in parallel when both are URLs)
-  const objPromise =
-    source.objText !== undefined
-      ? Promise.resolve(source.objText)
-      : source.objUrl
-        ? fetchText(resolveAssetUrl(source.objUrl), signal)
-        : Promise.reject(new Error("3D scene source is missing objUrl/objText"));
+  let sceneObject: THREE.Object3D;
+  let sceneHasEmissive = Boolean(source.hasEmissive);
+  let disposeParsedModel: (() => void) | null = null;
 
-  const mtlPromise =
-    source.mtlText !== undefined
-      ? Promise.resolve(source.mtlText)
-      : source.mtlUrl
-        ? fetchText(resolveAssetUrl(source.mtlUrl), signal).catch(() => null)
-        : Promise.resolve(null);
+  if (source.object) {
+    sceneObject = source.object;
+  } else {
+    // 1. Fetch OBJ and MTL text (in parallel when both are URLs)
+    const objPromise =
+      source.objText !== undefined
+        ? Promise.resolve(source.objText)
+        : source.objUrl
+          ? fetchText(resolveAssetUrl(source.objUrl), signal)
+          : Promise.reject(new Error("3D scene source is missing objUrl/objText/object"));
 
-  const [objText, mtlText] = await Promise.all([objPromise, mtlPromise]);
-  throwIfAborted(signal);
+    const mtlPromise =
+      source.mtlText !== undefined
+        ? Promise.resolve(source.mtlText)
+        : source.mtlUrl
+          ? fetchText(resolveAssetUrl(source.mtlUrl), signal).catch(() => null)
+          : Promise.resolve(null);
 
-  // 2. Parse MTL & OBJ while tracking texture loads through a LoadingManager
-  let pendingTextures = 0;
-  let resolveTextures!: () => void;
-  const texturesReady = new Promise<void>((resolve) => {
-    resolveTextures = resolve;
-  });
+    const [objText, mtlText] = await Promise.all([objPromise, mtlPromise]);
+    throwIfAborted(signal);
 
-  const manager = new THREE.LoadingManager();
-  manager.onStart = (_url, _loaded, total) => {
-    pendingTextures = Math.max(pendingTextures, total);
-  };
-  manager.onLoad = () => resolveTextures();
-  manager.onError = () => {
-    // Allow scene to render cleanly even if one auxiliary texture fails
-  };
-
-  const doubleSidedFallback =
-    source.doubleSidedMaterials && source.doubleSidedMaterials.length > 0
-      ? new Set(source.doubleSidedMaterials)
-      : undefined;
-
-  let materialLibrary: RobloxMaterialLibrary | null = null;
-  if (mtlText && mtlText.trim()) {
-    materialLibrary = parseRobloxMtl(mtlText, {
-      resolveAssetUrl,
-      doubleSidedFallback,
-      manager,
+    // 2. Parse MTL & OBJ while tracking texture loads through a LoadingManager
+    let pendingTextures = 0;
+    let resolveTextures!: () => void;
+    const texturesReady = new Promise<void>((resolve) => {
+      resolveTextures = resolve;
     });
-    materialLibrary.preload();
-  }
 
-  const parsedModel = parseRobloxObj(objText, materialLibrary);
+    const manager = new THREE.LoadingManager();
+    manager.onStart = (_url, _loaded, total) => {
+      pendingTextures = Math.max(pendingTextures, total);
+    };
+    manager.onLoad = () => resolveTextures();
+    manager.onError = () => {
+      // Allow scene to render cleanly even if one auxiliary texture fails
+    };
 
-  // Wait for queued textures so the avatar appears textured on its first frame
-  if (pendingTextures > 0) {
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
-      };
-      const onAbort = () => done();
-      const timer = setTimeout(done, TEXTURE_LOAD_TIMEOUT_MS);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      texturesReady.then(done);
-    });
-  }
+    const doubleSidedFallback =
+      source.doubleSidedMaterials && source.doubleSidedMaterials.length > 0
+        ? new Set(source.doubleSidedMaterials)
+        : undefined;
 
-  if (signal?.aborted) {
-    parsedModel.dispose();
-    throw new DOMException("Aborted", "AbortError");
+    let materialLibrary: RobloxMaterialLibrary | null = null;
+    if (mtlText && mtlText.trim()) {
+      materialLibrary = parseRobloxMtl(mtlText, {
+        resolveAssetUrl,
+        doubleSidedFallback,
+        manager,
+      });
+      materialLibrary.preload();
+    }
+
+    const parsedModel = parseRobloxObj(objText, materialLibrary);
+    sceneObject = parsedModel.object;
+    sceneHasEmissive = parsedModel.hasEmissive;
+    disposeParsedModel = () => parsedModel.dispose();
+
+    // Wait for queued textures so the avatar appears textured on its first frame
+    if (pendingTextures > 0) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => done();
+        const timer = setTimeout(done, TEXTURE_LOAD_TIMEOUT_MS);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        texturesReady.then(done);
+      });
+    }
+
+    if (signal?.aborted) {
+      disposeParsedModel();
+      throw new DOMException("Aborted", "AbortError");
+    }
   }
 
   // 3. Configure WebGLRenderer to match Roblox's r137 gamma-space pipeline
@@ -170,10 +181,10 @@ export async function createRoblox3DViewport(
   camera.lookAt(target);
 
   scene.add(camera);
-  scene.add(parsedModel.object);
+  scene.add(sceneObject);
 
   let lightingRig: RobloxLightingRig = attachRobloxLighting(scene, camera, initialLightingMode);
-  const emissionComposer = parsedModel.hasEmissive ? new RobloxEmissionComposer() : null;
+  const emissionComposer = sceneHasEmissive ? new RobloxEmissionComposer() : null;
 
   // 5. OrbitControls
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -230,7 +241,7 @@ export async function createRoblox3DViewport(
 
   return {
     canvas: renderer.domElement,
-    hasEmissive: parsedModel.hasEmissive,
+    hasEmissive: sceneHasEmissive,
 
     resetCamera() {
       if (disposed) return;
@@ -266,7 +277,7 @@ export async function createRoblox3DViewport(
       controls.dispose();
       lightingRig.dispose();
       emissionComposer?.dispose();
-      parsedModel.dispose();
+      disposeParsedModel?.();
       scene.clear();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {

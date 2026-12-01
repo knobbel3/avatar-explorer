@@ -241,9 +241,15 @@ export function ExplorationSidebar({
                   : `${loadedCount} loaded`
                 : branch.status === "prefetching" || branch.status === "loading"
                   ? "Preloading..."
-                  : totalCount
-                    ? `${totalCount} friends`
-                    : "Queued";
+                  : branch.status === "ready" || branch.exhausted
+                    ? totalCount != null
+                      ? `${totalCount} friends`
+                      : "0 friends"
+                    : branch.status === "error"
+                      ? "Failed to load"
+                      : totalCount != null
+                        ? `${totalCount} friends`
+                        : "Queued";
 
             return (
               <div

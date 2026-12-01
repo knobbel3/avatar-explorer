@@ -1,3 +1,5 @@
+import type { Object3D } from "three";
+
 export interface Vec3 {
   x: number;
   y: number;
@@ -17,7 +19,7 @@ export interface Roblox3DAabb {
 
 /**
  * Generic Roblox 3D scene source (compatible with avatar-3d, asset-3d, outfit-3d,
- * bundle-3d, or pre-fetched inline OBJ/MTL strings).
+ * bundle-3d, inline OBJ/MTL strings, or pre-composed client-side Three.js Object3D).
  */
 export interface Roblox3DSceneSource {
   camera: Roblox3DCameraSpec;
@@ -26,6 +28,9 @@ export interface Roblox3DSceneSource {
   objText?: string;
   mtlUrl?: string | null;
   mtlText?: string | null;
+  /** Pre-composed Three.js root object (from client-side .rbxm/.mesh composer). */
+  object?: Object3D;
+  hasEmissive?: boolean;
   /** Optional fallback list of double-sided material names (legacy manifests). */
   doubleSidedMaterials?: string[];
 }

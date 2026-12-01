@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import type {
   AuthenticatedRobloxUser,
   Avatar3DManifestResponse,
@@ -159,12 +160,20 @@ interface FetchResult<T> {
 
 async function robloxFetch<T>(
   url: string,
-  options: { method?: "GET" | "POST"; body?: unknown; cookie?: string; timeoutMs?: number } = {}
+  options: {
+    method?: "GET" | "POST";
+    body?: unknown;
+    cookie?: string;
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+  } = {}
 ): Promise<FetchResult<T>> {
-  const { method = "GET", body = null, cookie = "", timeoutMs = 12000 } = options;
+  const { method = "GET", body = null, cookie = "", headers: extraHeaders, timeoutMs = 12000 } =
+    options;
   const headers: Record<string, string> = {
     Accept: "application/json",
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    ...extraHeaders,
   };
   if (body !== null) {
     headers["Content-Type"] = "application/json";
@@ -2184,4 +2193,192 @@ export async function renderOutfitRecipe(params: {
   const result: OutfitRenderResponse = { mode: "3d", manifest };
   setCached(cacheKey, result, 15 * 60 * 1000);
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only Roblox Asset Delivery Proxy (Binary .rbxm, XML .rbxmx, .mesh, PNG)
+// ---------------------------------------------------------------------------
+
+const MAX_ASSET_BYTES = 25 * 1024 * 1024;
+
+function sniffAssetContentType(bytes: Uint8Array, headerContentType: string | null): string {
+  if (bytes.length >= 8) {
+    // <roblox! binary RBXM
+    if (
+      bytes[0] === 0x3c &&
+      bytes[1] === 0x72 &&
+      bytes[2] === 0x6f &&
+      bytes[3] === 0x62 &&
+      bytes[4] === 0x6c &&
+      bytes[5] === 0x6f &&
+      bytes[6] === 0x78 &&
+      bytes[7] === 0x21
+    ) {
+      return "application/octet-stream";
+    }
+    // PNG
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return "image/png";
+    }
+    // JPEG
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return "image/jpeg";
+    }
+    // WEBP (RIFF....WEBP)
+    if (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    ) {
+      return "image/webp";
+    }
+    // <roblox XML RBXMX
+    if (
+      bytes[0] === 0x3c &&
+      bytes[1] === 0x72 &&
+      bytes[2] === 0x6f &&
+      bytes[3] === 0x62 &&
+      bytes[4] === 0x6c &&
+      bytes[5] === 0x6f &&
+      bytes[6] === 0x78
+    ) {
+      return "application/xml; charset=utf-8";
+    }
+    // FileMesh "version "
+    if (
+      bytes[0] === 0x76 &&
+      bytes[1] === 0x65 &&
+      bytes[2] === 0x72 &&
+      bytes[3] === 0x73 &&
+      bytes[4] === 0x69 &&
+      bytes[5] === 0x6f &&
+      bytes[6] === 0x6e &&
+      bytes[7] === 0x20
+    ) {
+      return "application/octet-stream";
+    }
+  }
+
+  return headerContentType || "application/octet-stream";
+}
+
+interface AssetDeliveryV2Response {
+  locations?: Array<{ assetFormat?: string; location?: string }>;
+  assetTypeId?: number;
+  errors?: Array<{ code?: number; message?: string }>;
+}
+
+export type RobloxAssetFormat = "avatar_meshpart_head" | "avatar_meshpart_accessory";
+
+export function parseRobloxAssetFormat(
+  raw: string | null | undefined
+): RobloxAssetFormat | undefined {
+  if (raw === "avatar_meshpart_head" || raw === "avatar_meshpart_accessory") {
+    return raw;
+  }
+  return undefined;
+}
+
+export async function getRobloxAssetBinary(
+  assetId: number,
+  cookie?: string,
+  assetFormat?: RobloxAssetFormat
+): Promise<{ bytes: Uint8Array; contentType: string; assetTypeId: number | null }> {
+  const locCacheKey = `asset-loc:${assetId}:${assetFormat || "source"}`;
+  let cachedLoc = getCached<{ location: string; assetTypeId: number | null }>(locCacheKey);
+
+  if (!cachedLoc) {
+    const fetchLoc = async (withCookie: string | undefined, fmt: RobloxAssetFormat | undefined) => {
+      const headers = fmt ? { "Roblox-AssetFormat": fmt } : undefined;
+      let res = await robloxFetch<AssetDeliveryV2Response>(
+        `https://assetdelivery.roblox.com/v2/assetId/${assetId}`,
+        { cookie: withCookie, headers }
+      );
+      if (res.status === 429) {
+        await sleep(600);
+        res = await robloxFetch<AssetDeliveryV2Response>(
+          `https://assetdelivery.roblox.com/v2/assetId/${assetId}`,
+          { cookie: withCookie, headers }
+        );
+      }
+      if ((!res.ok || !res.data?.locations?.[0]?.location) && withCookie) {
+        // Retry anonymously if cookie caused auth issue on a public asset
+        res = await robloxFetch<AssetDeliveryV2Response>(
+          `https://assetdelivery.roblox.com/v2/assetId/${assetId}`,
+          { headers }
+        );
+      }
+      return res;
+    };
+
+    let res = await fetchLoc(cookie, assetFormat);
+    if ((!res.ok || !res.data?.locations?.[0]?.location) && assetFormat) {
+      // Fallback to default 'source' format if requested MeshPart format is unavailable
+      res = await fetchLoc(cookie, undefined);
+    }
+
+    const location = res.data?.locations?.[0]?.location;
+    if (!res.ok || !location) {
+      const msg =
+        res.data?.errors?.[0]?.message || `Asset ${assetId} unavailable (HTTP ${res.status})`;
+      throw new RobloxApiError(msg, res.status || 404);
+    }
+
+    if (!isAllowedRobloxCdnUrl(location)) {
+      throw new RobloxApiError("Disallowed asset delivery CDN host", 502);
+    }
+
+    cachedLoc = {
+      location,
+      assetTypeId: typeof res.data?.assetTypeId === "number" ? res.data.assetTypeId : null,
+    };
+    setCached(locCacheKey, cachedLoc, 10 * 60 * 1000);
+  }
+
+  const binRes = await fetch(cachedLoc.location, {
+    headers: { "User-Agent": "Mozilla/5.0" },
+    cache: "no-store",
+  });
+
+  if (!binRes.ok) {
+    cache.delete(locCacheKey);
+    throw new RobloxApiError(`Failed to download asset ${assetId} (HTTP ${binRes.status})`, 502);
+  }
+
+  const contentLength = Number(binRes.headers.get("content-length") || "0");
+  if (contentLength > MAX_ASSET_BYTES) {
+    throw new RobloxApiError("Asset exceeds 25 MB size limit", 413);
+  }
+
+  const arr = await binRes.arrayBuffer();
+  if (arr.byteLength > MAX_ASSET_BYTES) {
+    throw new RobloxApiError("Asset exceeds 25 MB size limit", 413);
+  }
+
+  let bytes = new Uint8Array(arr);
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    try {
+      const gunzipped = gunzipSync(bytes);
+      if (gunzipped.byteLength > MAX_ASSET_BYTES) {
+        throw new RobloxApiError("Decompressed asset exceeds 25 MB size limit", 413);
+      }
+      bytes = new Uint8Array(gunzipped);
+    } catch (err) {
+      if (err instanceof RobloxApiError) throw err;
+      // Leave raw bytes intact if buffer only shared gzip magic bytes accidentally
+    }
+  }
+  const contentType = sniffAssetContentType(bytes, binRes.headers.get("content-type"));
+
+  return {
+    bytes,
+    contentType,
+    assetTypeId: cachedLoc.assetTypeId,
+  };
 }
