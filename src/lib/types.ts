@@ -169,11 +169,20 @@ export interface OutfitItemAdjustment {
   rotation?: Vec3;
   scale?: Vec3;
   order?: number;
+  puffiness?: number;
+  version?: number;
+}
+
+export interface OutfitEmoteEntry {
+  assetId: number;
+  assetName?: string;
+  position: number;
 }
 
 export interface OutfitAssetEntry {
   assetId: number;
   assetType: string;
+  assetTypeId?: number;
   meta?: OutfitItemAdjustment;
   cached?: {
     name: string;
@@ -208,6 +217,9 @@ export interface OutfitRecipe {
   bodyColors: OutfitBodyColors;
   scales: OutfitScales;
   items: OutfitAssetEntry[];
+  emotes?: OutfitEmoteEntry[];
+  defaultShirtApplied?: boolean;
+  defaultPantsApplied?: boolean;
 }
 
 export interface OutfitRevision {
@@ -225,17 +237,23 @@ export interface CustomOutfit {
   tags: string[];
   note: string;
   thumbnailDataUrl: string | null;
-  thumbnailMode: "front-auto" | "custom-angle" | "roblox-2d";
+  thumbnailMode: "roblox-render" | "front-auto" | "custom-angle" | "roblox-2d";
   recipe: OutfitRecipe;
-  source?: {
-    kind: "player" | "player-outfit" | "remix" | "scratch" | "share-code" | "json";
-    userId?: number;
-    username?: string;
-    robloxOutfitId?: number;
-    parentOutfitId?: string;
-  };
   revisions: OutfitRevision[];
 }
+
+export interface OutfitRender2DResponse {
+  mode: "2d";
+  dataUrl: string;
+  size: "420x420" | "720x720";
+}
+
+export interface OutfitRender3DResponse {
+  mode: "3d";
+  manifest: Avatar3DManifestResponse;
+}
+
+export type OutfitRenderResponse = OutfitRender2DResponse | OutfitRender3DResponse;
 
 export interface OutfitDraft {
   name: string;
@@ -285,4 +303,31 @@ export interface StudioBackupPayload {
   bookmarks: SavedAvatar[];
   outfits: CustomOutfit[];
   wardrobeItems: SavedWardrobeItem[];
+}
+
+export interface AvatarSpecResponse {
+  user: AvatarUser;
+  thumbnailUrl: string | null;
+  recipe: OutfitRecipe;
+  outfits: OutfitSummary[];
+}
+
+export interface RobloxOutfitSpecResponse {
+  id: number;
+  name: string;
+  thumbnailUrl: string | null;
+  recipe: OutfitRecipe;
+}
+
+export interface CatalogItemSummaryResponse {
+  key: string;
+  id: number;
+  itemType: "Asset" | "Bundle";
+  name: string;
+  assetType: string;
+  creatorName: string | null;
+  price: number | null;
+  isOffSale: boolean | null;
+  thumbnailUrl: string | null;
+  catalogUrl: string;
 }

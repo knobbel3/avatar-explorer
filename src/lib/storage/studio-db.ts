@@ -76,25 +76,38 @@ export function deriveWardrobeSlotGroup(
   itemType: "Asset" | "Bundle" = "Asset"
 ): WardrobeSlotGroup {
   if (itemType === "Bundle") return "bundles";
-  const lower = (assetType || "").toLowerCase();
-  if (lower.includes("hair")) return "hair";
-  if (lower === "hat" || lower.includes("hataccessory")) return "hat";
-  if (lower === "face" || lower.includes("faceaccessory") || lower.includes("dynamichead")) {
+  const compact = (assetType || "").toLowerCase().replace(/[\s_-]+/g, "");
+  if (compact.includes("hair")) return "hair";
+  if (compact === "hat" || compact.includes("hataccessory")) return "hat";
+  if (
+    compact === "face" ||
+    compact === "head" ||
+    compact.includes("faceaccessory") ||
+    compact.includes("dynamichead") ||
+    compact.includes("makeup") ||
+    compact.includes("eyebrow") ||
+    compact.includes("eyelash")
+  ) {
     return "face";
   }
-  if (lower.includes("backaccessory")) return "back";
-  if (lower === "shirt" || lower === "pants" || lower === "tshirt" || lower === "shirtgraphic") {
+  if (compact.includes("backaccessory")) return "back";
+  if (
+    compact === "shirt" ||
+    compact === "pants" ||
+    compact === "tshirt" ||
+    compact === "shirtgraphic"
+  ) {
     return "classic-clothing";
   }
   if (
-    lower.includes("jacket") ||
-    lower.includes("sweater") ||
-    lower.includes("tshirtaccessory") ||
-    lower.includes("shirtaccessory") ||
-    lower.includes("pantsaccessory") ||
-    lower.includes("shortsaccessory") ||
-    lower.includes("dressskirt") ||
-    lower.includes("shoe")
+    compact.includes("jacket") ||
+    compact.includes("sweater") ||
+    compact.includes("tshirtaccessory") ||
+    compact.includes("shirtaccessory") ||
+    compact.includes("pantsaccessory") ||
+    compact.includes("shortsaccessory") ||
+    compact.includes("dressskirt") ||
+    compact.includes("shoe")
   ) {
     return "layered-clothing";
   }
@@ -328,7 +341,7 @@ export async function hydrateStudioStorage(): Promise<HydratedStudioStorage> {
     return {
       prefs,
       bookmarks: bookmarkRows,
-      outfits: outfitRows,
+      outfits: outfitRows.map(sanitizeOutfitRecord),
       wardrobeItems: wardrobeRows,
       pinnedTags,
       pinnedOutfitTags,
@@ -423,6 +436,14 @@ export async function deleteBookmarksFromDb(ids: number[]): Promise<void> {
   }
 }
 
+function sanitizeOutfitRecord(raw: CustomOutfit): CustomOutfit {
+  const copy = { ...raw } as CustomOutfit & { source?: unknown };
+  if ("source" in copy) {
+    delete copy.source;
+  }
+  return copy;
+}
+
 export async function putOutfitsInDb(items: CustomOutfit[]): Promise<void> {
   if (items.length === 0) return;
   const db = await openStudioDb();
@@ -430,7 +451,7 @@ export async function putOutfitsInDb(items: CustomOutfit[]): Promise<void> {
   try {
     const tx = db.transaction(STORE_OUTFITS, "readwrite");
     const store = tx.objectStore(STORE_OUTFITS);
-    for (const item of items) store.put(item);
+    for (const item of items) store.put(sanitizeOutfitRecord(item));
     await idbTxComplete(tx);
   } catch {
     // ignore
@@ -523,7 +544,9 @@ export function parseStudioBackupPayload(rawText: string): StudioBackupPayload {
     ? obj.bookmarks.filter((b): b is SavedAvatar => Boolean(b && Number.isFinite(b.id) && b.id > 0))
     : [];
   const outfits = Array.isArray(obj.outfits)
-    ? obj.outfits.filter((o): o is CustomOutfit => Boolean(o && typeof o.id === "string" && o.recipe))
+    ? obj.outfits
+        .filter((o): o is CustomOutfit => Boolean(o && typeof o.id === "string" && o.recipe))
+        .map(sanitizeOutfitRecord)
     : [];
   const wardrobeItems = Array.isArray(obj.wardrobeItems)
     ? obj.wardrobeItems.filter(

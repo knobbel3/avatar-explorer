@@ -27,12 +27,12 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
   {
     id: "library",
     href: "/library",
-    title: "Library & Wardrobe",
+    title: "Library",
     shortTitle: "Library",
-    subtitle: "Saved players, custom outfits, and bookmarked accessories.",
+    subtitle: "Saved custom outfits and bookmarked accessories.",
     icon: "bookmark",
     accent: "#f59e0b",
-    status: "soon",
+    status: "ready",
   },
   {
     id: "outfits",

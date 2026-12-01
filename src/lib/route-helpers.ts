@@ -12,10 +12,14 @@ export function jsonErrorResponse(err: unknown): NextResponse {
   return NextResponse.json({ error: message }, { status: 500 });
 }
 
-export function parsePositiveUserId(raw: string): number {
+export function parsePositiveId(raw: string, label = "ID"): number {
   const id = Number(raw);
   if (!Number.isInteger(id) || id <= 0) {
-    throw new RobloxApiError("Invalid userId", 400);
+    throw new RobloxApiError(`Invalid ${label}`, 400);
   }
   return id;
+}
+
+export function parsePositiveUserId(raw: string): number {
+  return parsePositiveId(raw, "userId");
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   ArrowRight,
   Bookmark,
@@ -12,14 +13,17 @@ import {
   Copy,
   ExternalLink,
   Image as ImageIcon,
+  Loader2,
   Plus,
   RefreshCw,
+  Sparkles,
   StickyNote,
   Tag,
   X,
 } from "lucide-react";
 import type { AvatarDetailsResponse, AvatarUser, SavedAvatar } from "@/lib/types";
 import { Avatar3DViewer, clearAvatar3DCache } from "./Avatar3DViewer";
+import { useStudio } from "./StudioProvider";
 
 interface QuickLookModalProps {
   user: AvatarUser | null;
@@ -108,6 +112,15 @@ export function QuickLookModal({
   onCopyText,
   onOpenAccount,
 }: QuickLookModalProps) {
+  const router = useRouter();
+  const {
+    wardrobeMap,
+    toggleWardrobeItem,
+    saveItemsToWardrobe,
+    snapshotPlayerOutfit,
+    snapshotRobloxOutfit,
+  } = useStudio();
+
   const [renderMode, setRenderMode] = useState<"2d" | "3d">("2d");
   const [hdState, setHdState] = useState<{ userId: number; url: string } | null>(null);
   const [hdRefreshing, setHdRefreshing] = useState(false);
@@ -115,6 +128,16 @@ export function QuickLookModal({
     null
   );
   const [wornExpanded, setWornExpanded] = useState(false);
+  const [outfitsExpanded, setOutfitsExpanded] = useState(false);
+  const [snapshottingCurrent, setSnapshottingCurrent] = useState(false);
+  const [snapshottingOutfitId, setSnapshottingOutfitId] = useState<number | null>(null);
+  const [namingTarget, setNamingTarget] = useState<
+    | { kind: "current" }
+    | { kind: "roblox-outfit"; outfitId: number; fallbackName: string }
+    | null
+  >(null);
+  const [outfitNameDraft, setOutfitNameDraft] = useState("");
+  const outfitNameInputRef = useRef<HTMLInputElement | null>(null);
   const [detailsState, setDetailsState] = useState<{
     userId: number;
     data: AvatarDetailsResponse;
@@ -129,12 +152,26 @@ export function QuickLookModal({
 
   useEffect(() => {
     setTagDraft("");
+    setNamingTarget(null);
+    setOutfitNameDraft("");
     setRefreshRequest((prev) => (prev && prev.userId !== userId ? null : prev));
     if (userId === null) {
       setHdState(null);
       setDetailsState(null);
     }
   }, [userId]);
+
+  const openOutfitNamePrompt = (
+    target: { kind: "current" } | { kind: "roblox-outfit"; outfitId: number; fallbackName: string },
+    defaultName: string
+  ) => {
+    setNamingTarget(target);
+    setOutfitNameDraft(defaultName);
+    requestAnimationFrame(() => {
+      outfitNameInputRef.current?.focus();
+      outfitNameInputRef.current?.select();
+    });
+  };
 
   useEffect(() => {
     if (user && bookmark && autoFocusTag) {
@@ -222,7 +259,7 @@ export function QuickLookModal({
 
   // Fetch worn items only when expanded
   useEffect(() => {
-    if (userId === null || !wornExpanded) {
+    if (userId === null || (!wornExpanded && !outfitsExpanded)) {
       setDetailsState(null);
       return;
     }
@@ -249,7 +286,7 @@ export function QuickLookModal({
     return () => {
       cancelled = true;
     };
-  }, [userId, wornExpanded]);
+  }, [userId, wornExpanded, outfitsExpanded]);
 
   if (!user) return null;
 
@@ -383,19 +420,103 @@ export function QuickLookModal({
                 </span>
               </div>
 
-              <button
-                type="button"
-                className={`pill-btn ${isBookmarked ? "active" : ""}`}
-                onClick={() => onToggleBookmark(userWithBestThumb)}
-              >
-                <Bookmark
-                  size={14}
-                  color={isBookmarked ? "var(--bookmark)" : "currentColor"}
-                  fill={isBookmarked ? "var(--bookmark)" : "none"}
-                />
-                <span>{isBookmarked ? "Bookmarked" : "Bookmark"}</span>
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className={`pill-btn ${namingTarget?.kind === "current" ? "active" : ""}`}
+                  disabled={snapshottingCurrent}
+                  title="Copy this avatar into your Library as a standalone outfit"
+                  onClick={() => {
+                    if (namingTarget?.kind === "current") {
+                      setNamingTarget(null);
+                      return;
+                    }
+                    openOutfitNamePrompt(
+                      { kind: "current" },
+                      user.username || user.displayName || "Outfit"
+                    );
+                  }}
+                >
+                  {snapshottingCurrent ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <Sparkles size={13} color="var(--accent-hover)" />
+                  )}
+                  <span>Save Outfit</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`pill-btn ${isBookmarked ? "active" : ""}`}
+                  onClick={() => onToggleBookmark(userWithBestThumb)}
+                >
+                  <Bookmark
+                    size={14}
+                    color={isBookmarked ? "var(--bookmark)" : "currentColor"}
+                    fill={isBookmarked ? "var(--bookmark)" : "none"}
+                  />
+                  <span>{isBookmarked ? "Bookmarked" : "Bookmark"}</span>
+                </button>
+              </div>
             </div>
+
+            {namingTarget?.kind === "current" && (
+              <form
+                className="ql-save-outfit-bar"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (snapshottingCurrent) return;
+                  setSnapshottingCurrent(true);
+                  try {
+                    const saved = await snapshotPlayerOutfit(userWithBestThumb, {
+                      name: outfitNameDraft,
+                      actionLabel: "View",
+                      onAction: (o) => {
+                        onClose();
+                        router.push(`/library?tab=outfits&inspectOutfit=${o.id}`);
+                      },
+                    });
+                    if (saved) setNamingTarget(null);
+                  } finally {
+                    setSnapshottingCurrent(false);
+                  }
+                }}
+              >
+                <Sparkles size={13} color="var(--accent-hover)" style={{ flexShrink: 0 }} />
+                <input
+                  ref={outfitNameInputRef}
+                  type="text"
+                  className="ql-save-outfit-input"
+                  value={outfitNameDraft}
+                  placeholder="Name this outfit..."
+                  disabled={snapshottingCurrent}
+                  onChange={(e) => setOutfitNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setNamingTarget(null);
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="pill-btn primary"
+                  disabled={snapshottingCurrent}
+                  style={{ height: 28, padding: "0 10px", fontSize: "0.75rem" }}
+                >
+                  {snapshottingCurrent ? <Loader2 size={12} className="spin" /> : "Save"}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 26, height: 26 }}
+                  title="Cancel"
+                  onClick={() => setNamingTarget(null)}
+                >
+                  <X size={12} />
+                </button>
+              </form>
+            )}
 
             <div className="copy-strip">
               <button
@@ -536,18 +657,57 @@ export function QuickLookModal({
               </div>
             )}
 
-            <button
-              type="button"
-              className="worn-accordion-btn"
-              onClick={() => setWornExpanded((v) => !v)}
-            >
-              <span>
-                {wornExpanded
-                  ? `Currently Wearing${details ? ` (${details.wornItems.length})` : ""}`
-                  : "Show worn accessories (optional)"}
-              </span>
-              {wornExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-            </button>
+            <div className="ql-accordion-header-row">
+              <button
+                type="button"
+                className="worn-accordion-btn"
+                onClick={() => setWornExpanded((v) => !v)}
+              >
+                <span>
+                  {wornExpanded
+                    ? `Currently Wearing${details ? ` (${details.wornItems.length})` : ""}`
+                    : "Show worn accessories (optional)"}
+                </span>
+                {wornExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </button>
+
+              {wornExpanded && details && details.wornItems.length > 0 && (
+                <button
+                  type="button"
+                  className="chip-btn"
+                  title="Save all wearable items to your Accessories library"
+                  onClick={() => {
+                    const wearables = details.wornItems.filter(
+                      (i) => !/(?:Animation|Emote)$/i.test(i.assetType)
+                    );
+                    const list = wearables.length > 0 ? wearables : details.wornItems;
+                    saveItemsToWardrobe(
+                      list.map((i) => ({
+                        id: i.id,
+                        itemType: "Asset" as const,
+                        name: i.name,
+                        assetType: i.assetType,
+                        creatorName: i.creatorName,
+                        price: i.price,
+                        isOffSale: i.isOffSale,
+                        thumbnailUrl: i.thumbnailUrl,
+                        catalogUrl: i.catalogUrl,
+                      })),
+                      {
+                        actionLabel: "Open Accessories",
+                        onAction: () => {
+                          onClose();
+                          router.push("/library?tab=accessories");
+                        },
+                      }
+                    );
+                  }}
+                >
+                  <Bookmark size={11} />
+                  <span>Save All</span>
+                </button>
+              )}
+            </div>
 
             {wornExpanded && (
               <div className="worn-grid">
@@ -562,27 +722,232 @@ export function QuickLookModal({
                   </span>
                 )}
                 {!detailsLoading &&
-                  details?.wornItems.map((item) => (
-                    <a
-                      key={item.id}
-                      className="worn-row"
-                      href={item.catalogUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      {item.thumbnailUrl && <img src={item.thumbnailUrl} alt={item.name} />}
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                          {item.name}
+                  details?.wornItems.map((item) => {
+                    const itemKey = `Asset:${item.id}`;
+                    const inWardrobe = wardrobeMap.has(itemKey);
+                    const priceText = item.isOffSale
+                      ? "Off-Sale"
+                      : item.price === 0
+                        ? "Free"
+                        : item.price != null
+                          ? `R$ ${item.price.toLocaleString()}`
+                          : null;
+
+                    return (
+                      <div key={item.id} className="worn-row">
+                        {item.thumbnailUrl && <img src={item.thumbnailUrl} alt={item.name} />}
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div
+                            style={{
+                              fontWeight: 500,
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {item.name}
+                          </div>
+                          <div style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
+                            {item.assetType}
+                            {item.creatorName ? ` · ${item.creatorName}` : ""}
+                            {priceText ? ` · ${priceText}` : ""}
+                          </div>
                         </div>
-                        <div style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
-                          {item.assetType}
-                          {item.creatorName ? ` · ${item.creatorName}` : ""}
+
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className={`icon-btn worn-action-btn ${inWardrobe ? "active" : ""}`}
+                            title={inWardrobe ? "Saved in Accessories (click to remove)" : "Save to Accessories"}
+                            onClick={() => {
+                              toggleWardrobeItem(
+                                {
+                                  id: item.id,
+                                  itemType: "Asset",
+                                  name: item.name,
+                                  assetType: item.assetType,
+                                  creatorName: item.creatorName,
+                                  price: item.price,
+                                  isOffSale: item.isOffSale,
+                                  thumbnailUrl: item.thumbnailUrl,
+                                  catalogUrl: item.catalogUrl,
+                                },
+                                {
+                                  actionLabel: "+ Tag",
+                                  onAction: (saved) => {
+                                    onClose();
+                                    router.push(
+                                      `/library?tab=accessories&tagItem=${encodeURIComponent(saved.key)}`
+                                    );
+                                  },
+                                }
+                              );
+                            }}
+                          >
+                            <Bookmark
+                              size={13}
+                              color={inWardrobe ? "var(--bookmark)" : "currentColor"}
+                              fill={inWardrobe ? "var(--bookmark)" : "none"}
+                            />
+                          </button>
+
+                          <a
+                            className="icon-btn worn-action-btn"
+                            href={item.catalogUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Open on Roblox Catalog"
+                          >
+                            <ExternalLink size={13} />
+                          </a>
                         </div>
                       </div>
-                    </a>
-                  ))}
+                    );
+                  })}
               </div>
+            )}
+
+            {(outfitsExpanded || !details || details.outfits.length > 0) && (
+              <>
+                <button
+                  type="button"
+                  className="worn-accordion-btn"
+                  onClick={() => setOutfitsExpanded((v) => !v)}
+                >
+                  <span>
+                    {outfitsExpanded
+                      ? `Public Saved Outfits${details ? ` (${details.outfits.length})` : ""}`
+                      : `Show player's saved outfits${details ? ` (${details.outfits.length})` : ""}`}
+                  </span>
+                  {outfitsExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                </button>
+
+                {outfitsExpanded && (
+                  <div className="worn-grid">
+                    {detailsLoading && (
+                      <span style={{ fontSize: "0.78rem", color: "var(--muted)" }}>
+                        Loading public outfits...
+                      </span>
+                    )}
+                    {!detailsLoading && details && details.outfits.length === 0 && (
+                      <span style={{ fontSize: "0.78rem", color: "var(--muted)" }}>
+                        No public saved outfits found.
+                      </span>
+                    )}
+                    {!detailsLoading &&
+                      details?.outfits.map((outfit) => {
+                        const busy = snapshottingOutfitId === outfit.id;
+                        const isNamingThis =
+                          namingTarget?.kind === "roblox-outfit" &&
+                          namingTarget.outfitId === outfit.id;
+                        return (
+                          <div key={outfit.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <div className="worn-row">
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div
+                                  style={{
+                                    fontWeight: 500,
+                                    whiteSpace: "nowrap",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                  }}
+                                >
+                                  {outfit.name}
+                                </div>
+                                <div style={{ fontSize: "0.71rem", color: "var(--muted)" }}>
+                                  ID {outfit.id}
+                                  {outfit.isEditable ? " · Custom Outfit" : ""}
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                className={`chip-btn ${isNamingThis ? "active" : ""}`}
+                                disabled={busy}
+                                title="Copy this outfit into your Library"
+                                onClick={() => {
+                                  if (isNamingThis) {
+                                    setNamingTarget(null);
+                                    return;
+                                  }
+                                  openOutfitNamePrompt(
+                                    {
+                                      kind: "roblox-outfit",
+                                      outfitId: outfit.id,
+                                      fallbackName: outfit.name,
+                                    },
+                                    outfit.name || user.username || `Outfit ${outfit.id}`
+                                  );
+                                }}
+                              >
+                                {busy ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
+                                <span>Save</span>
+                              </button>
+                            </div>
+
+                            {isNamingThis && (
+                              <form
+                                className="ql-save-outfit-bar"
+                                onSubmit={async (e) => {
+                                  e.preventDefault();
+                                  if (busy) return;
+                                  setSnapshottingOutfitId(outfit.id);
+                                  try {
+                                    const saved = await snapshotRobloxOutfit(outfit.id, {
+                                      name: outfitNameDraft,
+                                      fallbackName: outfit.name,
+                                      actionLabel: "View",
+                                      onAction: (o) => {
+                                        onClose();
+                                        router.push(`/library?tab=outfits&inspectOutfit=${o.id}`);
+                                      },
+                                    });
+                                    if (saved) setNamingTarget(null);
+                                  } finally {
+                                    setSnapshottingOutfitId(null);
+                                  }
+                                }}
+                              >
+                                <input
+                                  ref={outfitNameInputRef}
+                                  type="text"
+                                  className="ql-save-outfit-input"
+                                  value={outfitNameDraft}
+                                  placeholder="Name this outfit..."
+                                  disabled={busy}
+                                  onChange={(e) => setOutfitNameDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Escape") {
+                                      e.stopPropagation();
+                                      setNamingTarget(null);
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="submit"
+                                  className="pill-btn primary"
+                                  disabled={busy}
+                                  style={{ height: 26, padding: "0 9px", fontSize: "0.73rem" }}
+                                >
+                                  {busy ? <Loader2 size={11} className="spin" /> : "Save"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  style={{ width: 24, height: 24 }}
+                                  title="Cancel"
+                                  onClick={() => setNamingTarget(null)}
+                                >
+                                  <X size={11} />
+                                </button>
+                              </form>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

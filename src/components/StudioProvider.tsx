@@ -15,10 +15,14 @@ import {
 } from "react";
 import type {
   AuthSessionResponse,
+  AvatarSpecResponse,
   AvatarUser,
+  CatalogItemSummaryResponse,
   CustomOutfit,
   FriendsPageResponse,
   OutfitDraft,
+  OutfitRender2DResponse,
+  RobloxOutfitSpecResponse,
   SavedAvatar,
   SavedWardrobeItem,
   ToastItem,
@@ -30,10 +34,15 @@ import {
   buildStudioBackupPayload,
   DEFAULT_USER_PREFS,
   deleteBookmarksFromDb,
+  deleteOutfitsFromDb,
+  deleteWardrobeItemsFromDb,
+  deriveWardrobeSlotGroup,
   hydrateStudioStorage,
   MAX_PERSISTED_SEEN,
   parseStudioBackupPayload,
   putBookmarksInDb,
+  putOutfitsInDb,
+  putWardrobeItemsInDb,
   replaceAllBookmarksInDb,
   setStudioMeta,
 } from "@/lib/storage";
@@ -66,12 +75,77 @@ export interface BookmarkTagSummary {
   pinned: boolean;
 }
 
+export interface WardrobeSaveInput {
+  id: number;
+  itemType?: "Asset" | "Bundle";
+  name: string;
+  assetType: string;
+  creatorName: string | null;
+  price: number | null;
+  isOffSale: boolean | null;
+  thumbnailUrl: string | null;
+  catalogUrl?: string;
+}
+
+function parseCatalogInput(
+  rawInput: string
+): { id: number; itemType: "Asset" | "Bundle" } | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const id = Number(trimmed);
+    return id > 0 ? { id, itemType: "Asset" } : null;
+  }
+  const bundleMatch = trimmed.match(/roblox\.com\/bundles\/(\d+)/i);
+  if (bundleMatch) {
+    const id = Number(bundleMatch[1]);
+    return id > 0 ? { id, itemType: "Bundle" } : null;
+  }
+  const assetMatch = trimmed.match(/roblox\.com\/(?:catalog|library)\/(\d+)/i);
+  if (assetMatch) {
+    const id = Number(assetMatch[1]);
+    return id > 0 ? { id, itemType: "Asset" } : null;
+  }
+  return null;
+}
+
 const INITIAL_AUTH_SESSION: AuthSessionResponse = {
   status: "none",
   source: null,
   user: null,
   hasEnvCookie: false,
 };
+
+async function compressDataUrlToWebP(rawDataUrl: string): Promise<string> {
+  if (typeof window === "undefined" || !rawDataUrl.startsWith("data:image/")) {
+    return rawDataUrl;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || 420;
+        const h = img.naturalHeight || 420;
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const webp = canvas.toDataURL("image/webp", 0.9);
+        resolve(webp.startsWith("data:image/webp") ? webp : rawDataUrl);
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
 
 interface StudioContextValue {
   hydrated: boolean;
@@ -134,11 +208,82 @@ interface StudioContextValue {
   updateBookmarkedAvatarUrl: (userId: number, url: string) => void;
   replaceSavedBookmarksMap: (next: Map<number, SavedAvatar>) => void;
 
-  // Custom Outfits & Wardrobe (IndexedDB-backed, populated across Slices 2-5)
+  // Custom Outfits & Accessories (IndexedDB-backed)
   outfitsMap: Map<string, CustomOutfit>;
-  wardrobeMap: Map<string, SavedWardrobeItem>;
+  outfitsMapRef: MutableRefObject<Map<string, CustomOutfit>>;
+  allOutfitItems: CustomOutfit[];
+  allOutfitTags: BookmarkTagSummary[];
   pinnedOutfitTags: string[];
+  renderingOutfitIds: Set<string>;
+  renderOutfitThumbnail: (
+    outfitId: string,
+    opts?: { forceRefresh?: boolean; silent?: boolean }
+  ) => Promise<string | null>;
+  saveCustomOutfit: (outfit: CustomOutfit) => void;
+  snapshotPlayerOutfit: (
+    user: AvatarUser,
+    opts?: { name?: string; onAction?: (outfit: CustomOutfit) => void; actionLabel?: string }
+  ) => Promise<CustomOutfit | null>;
+  snapshotRobloxOutfit: (
+    outfitId: number,
+    opts?: {
+      name?: string;
+      fallbackName?: string;
+      onAction?: (outfit: CustomOutfit) => void;
+      actionLabel?: string;
+    }
+  ) => Promise<CustomOutfit | null>;
+  updateOutfitMeta: (
+    id: string,
+    patch: { name?: string; favorite?: boolean; tags?: string[]; note?: string }
+  ) => void;
+  toggleOutfitTag: (id: string, rawTag: string) => void;
+  bulkAddOutfitTag: (ids: string[], rawTag: string) => void;
+  bulkRemoveOutfitTag: (ids: string[], rawTag: string) => void;
+  removeOutfitsWithUndo: (ids: string[], customLabel?: string) => void;
+  clearAllOutfits: () => void;
+  togglePinOutfitTag: (tag: string) => void;
+  renameOutfitTagGlobally: (
+    oldTag: string,
+    rawNewTag: string
+  ) => { newTag: string; touched: number } | null;
+  deleteOutfitTagGlobally: (tag: string) => void;
+  refreshOutfitPrices: (targetOutfitId?: string) => Promise<void>;
+
+  wardrobeMap: Map<string, SavedWardrobeItem>;
+  wardrobeMapRef: MutableRefObject<Map<string, SavedWardrobeItem>>;
+  allWardrobeItems: SavedWardrobeItem[];
+  allWardrobeTags: BookmarkTagSummary[];
   pinnedWardrobeTags: string[];
+  saveItemsToWardrobe: (
+    items: WardrobeSaveInput[],
+    opts?: { onAction?: (saved: SavedWardrobeItem[]) => void; actionLabel?: string }
+  ) => SavedWardrobeItem[];
+  toggleWardrobeItem: (
+    item: WardrobeSaveInput,
+    opts?: { onAction?: (saved: SavedWardrobeItem) => void; actionLabel?: string }
+  ) => boolean;
+  addWardrobeByInput: (
+    rawInput: string,
+    opts?: { onAction?: (saved: SavedWardrobeItem) => void; actionLabel?: string }
+  ) => Promise<SavedWardrobeItem | null>;
+  updateWardrobeItemMeta: (
+    key: string,
+    patch: { favorite?: boolean; tags?: string[]; note?: string }
+  ) => void;
+  toggleWardrobeItemTag: (key: string, rawTag: string) => void;
+  bulkAddWardrobeTag: (keys: string[], rawTag: string) => void;
+  bulkRemoveWardrobeTag: (keys: string[], rawTag: string) => void;
+  removeWardrobeItemsWithUndo: (keys: string[], customLabel?: string) => void;
+  clearAllWardrobeItems: () => void;
+  togglePinWardrobeTag: (tag: string) => void;
+  renameWardrobeTagGlobally: (
+    oldTag: string,
+    rawNewTag: string
+  ) => { newTag: string; touched: number } | null;
+  deleteWardrobeTagGlobally: (tag: string) => void;
+  refreshWardrobePrices: () => Promise<void>;
+
   activeOutfitDraft: OutfitDraft | null;
 
   // Preserved Explorer Branches & In-Memory Session across route switches
@@ -192,6 +337,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [pinnedOutfitTags, setPinnedOutfitTags] = useState<string[]>([]);
   const [pinnedWardrobeTags, setPinnedWardrobeTags] = useState<string[]>([]);
   const [activeOutfitDraft, setActiveOutfitDraft] = useState<OutfitDraft | null>(null);
+  const [renderingOutfitIds, setRenderingOutfitIds] = useState<Set<string>>(() => new Set());
+  const renderingOutfitIdsRef = useRef<Set<string>>(new Set());
 
   const [branches, setBranches] = useState<WorkspaceBranch[]>([]);
   const [activeUserId, setActiveUserId] = useState<number | null>(null);
@@ -205,6 +352,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const pinnedTagsRef = useRef<string[]>(pinnedTags);
   pinnedTagsRef.current = pinnedTags;
+
+  const pinnedOutfitTagsRef = useRef<string[]>(pinnedOutfitTags);
+  pinnedOutfitTagsRef.current = pinnedOutfitTags;
+
+  const pinnedWardrobeTagsRef = useRef<string[]>(pinnedWardrobeTags);
+  pinnedWardrobeTagsRef.current = pinnedWardrobeTags;
+
+  const outfitsMapRef = useRef<Map<string, CustomOutfit>>(outfitsMap);
+  outfitsMapRef.current = outfitsMap;
+
+  const wardrobeMapRef = useRef<Map<string, SavedWardrobeItem>>(wardrobeMap);
+  wardrobeMapRef.current = wardrobeMap;
 
   const authSessionRef = useRef<AuthSessionResponse>(authSession);
   authSessionRef.current = authSession;
@@ -326,12 +485,19 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       savedMapRef.current = bmMap;
       setSavedMap(bmMap);
 
-      setOutfitsMap(new Map(data.outfits.map((o) => [o.id, o])));
-      setWardrobeMap(new Map(data.wardrobeItems.map((w) => [w.key, w])));
+      const nextOutfits = new Map(data.outfits.map((o) => [o.id, o]));
+      outfitsMapRef.current = nextOutfits;
+      setOutfitsMap(nextOutfits);
+
+      const nextWardrobe = new Map(data.wardrobeItems.map((w) => [w.key, w]));
+      wardrobeMapRef.current = nextWardrobe;
+      setWardrobeMap(nextWardrobe);
 
       pinnedTagsRef.current = data.pinnedTags;
       setPinnedTags(data.pinnedTags);
+      pinnedOutfitTagsRef.current = data.pinnedOutfitTags;
       setPinnedOutfitTags(data.pinnedOutfitTags);
+      pinnedWardrobeTagsRef.current = data.pinnedWardrobeTags;
       setPinnedWardrobeTags(data.pinnedWardrobeTags);
       setActiveOutfitDraft(data.activeOutfitDraft);
 
@@ -829,6 +995,1069 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [syncBookmarksFallback]
   );
 
+  // ---------------------------------------------------------------------------
+  // Wardrobe (Saved Accessories, Clothing, Faces, Bundles) CRUD & Tags
+  // ---------------------------------------------------------------------------
+
+  const restoreRemovedWardrobe = useCallback(
+    (removed: SavedWardrobeItem[]) => {
+      if (removed.length === 0) return;
+      const next = new Map(wardrobeMapRef.current);
+      for (const item of removed) next.set(item.key, item);
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void putWardrobeItemsInDb(removed);
+      pushToast(
+        removed.length === 1
+          ? `Restored "${removed[0].name}"`
+          : `Restored ${removed.length} wardrobe items`,
+        "success"
+      );
+    },
+    [pushToast]
+  );
+
+  const removeWardrobeItemsWithUndo = useCallback(
+    (keys: string[], customLabel?: string) => {
+      const removed: SavedWardrobeItem[] = [];
+      const next = new Map(wardrobeMapRef.current);
+      for (const key of keys) {
+        const existing = next.get(key);
+        if (existing) {
+          removed.push(existing);
+          next.delete(key);
+        }
+      }
+      if (removed.length === 0) return;
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void deleteWardrobeItemsFromDb(removed.map((r) => r.key));
+
+      const msg =
+        customLabel ??
+        (removed.length === 1
+          ? `Removed "${removed[0].name}" from Accessories`
+          : `Removed ${removed.length} items from Accessories`);
+      pushToast(msg, "default", {
+        label: "Undo",
+        onClick: () => restoreRemovedWardrobe(removed),
+      });
+    },
+    [pushToast, restoreRemovedWardrobe]
+  );
+
+  const saveItemsToWardrobe = useCallback(
+    (
+      inputs: WardrobeSaveInput[],
+      opts?: { onAction?: (saved: SavedWardrobeItem[]) => void; actionLabel?: string }
+    ): SavedWardrobeItem[] => {
+      if (inputs.length === 0) return [];
+      const now = Date.now();
+      const next = new Map(wardrobeMapRef.current);
+      const addedOrUpdated: SavedWardrobeItem[] = [];
+      let newCount = 0;
+
+      for (const raw of inputs) {
+        if (!Number.isFinite(raw.id) || raw.id <= 0) continue;
+        const itemType: "Asset" | "Bundle" = raw.itemType === "Bundle" ? "Bundle" : "Asset";
+        const key = `${itemType}:${raw.id}`;
+        const existing = next.get(key);
+        const slotGroup = deriveWardrobeSlotGroup(raw.assetType, itemType);
+        const catalogUrl =
+          raw.catalogUrl ||
+          (itemType === "Bundle"
+            ? `https://www.roblox.com/bundles/${raw.id}`
+            : `https://www.roblox.com/catalog/${raw.id}`);
+
+        if (existing) {
+          const updated: SavedWardrobeItem = {
+            ...existing,
+            name: raw.name || existing.name,
+            assetType: raw.assetType || existing.assetType,
+            slotGroup,
+            creatorName: raw.creatorName ?? existing.creatorName,
+            price: raw.price ?? existing.price,
+            isOffSale: raw.isOffSale ?? existing.isOffSale,
+            thumbnailUrl: raw.thumbnailUrl || existing.thumbnailUrl,
+            catalogUrl,
+            priceCheckedAt: now,
+          };
+          next.set(key, updated);
+          addedOrUpdated.push(updated);
+        } else {
+          newCount += 1;
+          const record: SavedWardrobeItem = {
+            key,
+            id: raw.id,
+            itemType,
+            name: raw.name || `${itemType} ${raw.id}`,
+            assetType: raw.assetType || itemType,
+            slotGroup,
+            creatorName: raw.creatorName,
+            price: raw.price,
+            isOffSale: raw.isOffSale,
+            thumbnailUrl: raw.thumbnailUrl,
+            catalogUrl,
+            savedAt: now,
+            priceCheckedAt: now,
+            favorite: false,
+            tags: [],
+            note: "",
+          };
+          next.set(key, record);
+          addedOrUpdated.push(record);
+        }
+      }
+
+      if (addedOrUpdated.length === 0) return [];
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void putWardrobeItemsInDb(addedOrUpdated);
+
+      const label =
+        addedOrUpdated.length === 1
+          ? newCount > 0
+            ? `Saved "${addedOrUpdated[0].name}" to Accessories`
+            : `"${addedOrUpdated[0].name}" is already in Accessories`
+          : newCount > 0
+            ? `Saved ${newCount} new item${newCount === 1 ? "" : "s"} to Accessories`
+            : `All ${addedOrUpdated.length} items are already in Accessories`;
+
+      pushToast(
+        label,
+        newCount > 0 ? "success" : "default",
+        opts?.onAction
+          ? {
+              label: opts.actionLabel || "+ Tag",
+              onClick: () => opts.onAction?.(addedOrUpdated),
+            }
+          : undefined
+      );
+
+      return addedOrUpdated;
+    },
+    [pushToast]
+  );
+
+  const toggleWardrobeItem = useCallback(
+    (
+      input: WardrobeSaveInput,
+      opts?: { onAction?: (saved: SavedWardrobeItem) => void; actionLabel?: string }
+    ): boolean => {
+      const itemType: "Asset" | "Bundle" = input.itemType === "Bundle" ? "Bundle" : "Asset";
+      const key = `${itemType}:${input.id}`;
+      if (wardrobeMapRef.current.has(key)) {
+        removeWardrobeItemsWithUndo([key]);
+        return false;
+      }
+      const saved = saveItemsToWardrobe([input], {
+        actionLabel: opts?.actionLabel,
+        onAction: opts?.onAction ? (arr) => arr[0] && opts.onAction?.(arr[0]) : undefined,
+      });
+      return saved.length > 0;
+    },
+    [removeWardrobeItemsWithUndo, saveItemsToWardrobe]
+  );
+
+  const addWardrobeByInput = useCallback(
+    async (
+      rawInput: string,
+      opts?: { onAction?: (saved: SavedWardrobeItem) => void; actionLabel?: string }
+    ): Promise<SavedWardrobeItem | null> => {
+      const parsed = parseCatalogInput(rawInput);
+      if (!parsed) {
+        pushToast("Enter a valid Roblox Asset ID or roblox.com/catalog/... URL", "error");
+        return null;
+      }
+
+      try {
+        const res = await fetch(
+          `/api/catalog/assets/${parsed.id}?type=${encodeURIComponent(parsed.itemType)}`
+        );
+        const data = (await res.json().catch(() => ({}))) as Partial<CatalogItemSummaryResponse> & {
+          error?: string;
+        };
+        if (!res.ok || !data.id) {
+          throw new Error(data.error || `Item not found (HTTP ${res.status})`);
+        }
+
+        const saved = saveItemsToWardrobe(
+          [
+            {
+              id: data.id,
+              itemType: data.itemType || parsed.itemType,
+              name: data.name || `${parsed.itemType} ${data.id}`,
+              assetType: data.assetType || parsed.itemType,
+              creatorName: data.creatorName ?? null,
+              price: data.price ?? null,
+              isOffSale: data.isOffSale ?? null,
+              thumbnailUrl: data.thumbnailUrl ?? null,
+              catalogUrl: data.catalogUrl,
+            },
+          ],
+          {
+            actionLabel: opts?.actionLabel,
+            onAction: opts?.onAction ? (arr) => arr[0] && opts.onAction?.(arr[0]) : undefined,
+          }
+        );
+        return saved[0] ?? null;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "Failed to fetch catalog item", "error");
+        return null;
+      }
+    },
+    [pushToast, saveItemsToWardrobe]
+  );
+
+  const updateWardrobeItemMeta = useCallback(
+    (key: string, patch: { favorite?: boolean; tags?: string[]; note?: string }) => {
+      const existing = wardrobeMapRef.current.get(key);
+      if (!existing) return;
+      const updated: SavedWardrobeItem = { ...existing, ...patch };
+      const next = new Map(wardrobeMapRef.current);
+      next.set(key, updated);
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void putWardrobeItemsInDb([updated]);
+    },
+    []
+  );
+
+  const toggleWardrobeItemTag = useCallback((key: string, rawTag: string) => {
+    const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+    if (!clean) return;
+    const existing = wardrobeMapRef.current.get(key);
+    if (!existing) return;
+    const tags = existing.tags || [];
+    const nextTags = tags.includes(clean) ? tags.filter((t) => t !== clean) : [...tags, clean];
+    const updated: SavedWardrobeItem = { ...existing, tags: nextTags };
+    const next = new Map(wardrobeMapRef.current);
+    next.set(key, updated);
+    wardrobeMapRef.current = next;
+    setWardrobeMap(next);
+    void putWardrobeItemsInDb([updated]);
+  }, []);
+
+  const bulkAddWardrobeTag = useCallback(
+    (keys: string[], rawTag: string) => {
+      const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!clean || keys.length === 0) return;
+      const next = new Map(wardrobeMapRef.current);
+      const changed: SavedWardrobeItem[] = [];
+      for (const key of keys) {
+        const item = next.get(key);
+        if (!item) continue;
+        const tags = item.tags || [];
+        if (!tags.includes(clean)) {
+          const updated = { ...item, tags: [...tags, clean] };
+          next.set(key, updated);
+          changed.push(updated);
+        }
+      }
+      if (changed.length === 0) return;
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void putWardrobeItemsInDb(changed);
+      pushToast(`Tagged ${keys.length} item${keys.length === 1 ? "" : "s"} with #${clean}`, "success");
+    },
+    [pushToast]
+  );
+
+  const bulkRemoveWardrobeTag = useCallback(
+    (keys: string[], rawTag: string) => {
+      const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!clean || keys.length === 0) return;
+      const next = new Map(wardrobeMapRef.current);
+      const changed: SavedWardrobeItem[] = [];
+      for (const key of keys) {
+        const item = next.get(key);
+        if (!item) continue;
+        const tags = item.tags || [];
+        if (tags.includes(clean)) {
+          const updated = { ...item, tags: tags.filter((t) => t !== clean) };
+          next.set(key, updated);
+          changed.push(updated);
+        }
+      }
+      if (changed.length === 0) return;
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void putWardrobeItemsInDb(changed);
+      pushToast(`Removed #${clean} from ${keys.length} item${keys.length === 1 ? "" : "s"}`);
+    },
+    [pushToast]
+  );
+
+  const clearAllWardrobeItems = useCallback(() => {
+    const allKeys = [...wardrobeMapRef.current.keys()];
+    if (allKeys.length === 0) return;
+    removeWardrobeItemsWithUndo(
+      allKeys,
+      `Cleared all ${allKeys.length} Wardrobe item${allKeys.length === 1 ? "" : "s"}`
+    );
+  }, [removeWardrobeItemsWithUndo]);
+
+  const togglePinWardrobeTag = useCallback((tag: string) => {
+    const prev = pinnedWardrobeTagsRef.current;
+    const next = prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag];
+    pinnedWardrobeTagsRef.current = next;
+    setPinnedWardrobeTags(next);
+    void setStudioMeta("pinnedWardrobeTags", next);
+  }, []);
+
+  const renameWardrobeTagGlobally = useCallback(
+    (oldTag: string, rawNewTag: string): { newTag: string; touched: number } | null => {
+      const newTag = rawNewTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!newTag || newTag === oldTag) return null;
+      let merged = false;
+      const changed: SavedWardrobeItem[] = [];
+      const next = new Map(wardrobeMapRef.current);
+      for (const [key, item] of next) {
+        const tags = item.tags || [];
+        if (tags.includes(newTag)) merged = true;
+        if (!tags.includes(oldTag)) continue;
+        const replaced = tags.map((t) => (t === oldTag ? newTag : t));
+        const updated = { ...item, tags: [...new Set(replaced)] };
+        next.set(key, updated);
+        changed.push(updated);
+      }
+      if (changed.length === 0) return null;
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void putWardrobeItemsInDb(changed);
+
+      if (pinnedWardrobeTagsRef.current.includes(oldTag)) {
+        const updatedPinned = [
+          ...new Set(pinnedWardrobeTagsRef.current.map((t) => (t === oldTag ? newTag : t))),
+        ];
+        pinnedWardrobeTagsRef.current = updatedPinned;
+        setPinnedWardrobeTags(updatedPinned);
+        void setStudioMeta("pinnedWardrobeTags", updatedPinned);
+      }
+
+      pushToast(
+        merged ? `Merged #${oldTag} into #${newTag}` : `Renamed #${oldTag} to #${newTag}`,
+        "success"
+      );
+      return { newTag, touched: changed.length };
+    },
+    [pushToast]
+  );
+
+  const deleteWardrobeTagGlobally = useCallback(
+    (tag: string) => {
+      const affectedKeys: string[] = [];
+      const changed: SavedWardrobeItem[] = [];
+      const next = new Map(wardrobeMapRef.current);
+      for (const [key, item] of next) {
+        const tags = item.tags || [];
+        if (!tags.includes(tag)) continue;
+        affectedKeys.push(key);
+        const updated = { ...item, tags: tags.filter((t) => t !== tag) };
+        next.set(key, updated);
+        changed.push(updated);
+      }
+      if (affectedKeys.length === 0) return;
+
+      const wasPinned = pinnedWardrobeTagsRef.current.includes(tag);
+      wardrobeMapRef.current = next;
+      setWardrobeMap(next);
+      void putWardrobeItemsInDb(changed);
+
+      if (wasPinned) {
+        const updatedPinned = pinnedWardrobeTagsRef.current.filter((t) => t !== tag);
+        pinnedWardrobeTagsRef.current = updatedPinned;
+        setPinnedWardrobeTags(updatedPinned);
+        void setStudioMeta("pinnedWardrobeTags", updatedPinned);
+      }
+
+      pushToast(
+        `Deleted #${tag} from ${affectedKeys.length} item${affectedKeys.length === 1 ? "" : "s"}`,
+        "default",
+        {
+          label: "Undo",
+          onClick: () => {
+            const restored = new Map(wardrobeMapRef.current);
+            const restoredItems: SavedWardrobeItem[] = [];
+            for (const key of affectedKeys) {
+              const item = restored.get(key);
+              if (!item) continue;
+              const tags = item.tags || [];
+              if (!tags.includes(tag)) {
+                const updated = { ...item, tags: [...tags, tag] };
+                restored.set(key, updated);
+                restoredItems.push(updated);
+              }
+            }
+            wardrobeMapRef.current = restored;
+            setWardrobeMap(restored);
+            void putWardrobeItemsInDb(restoredItems);
+            if (wasPinned && !pinnedWardrobeTagsRef.current.includes(tag)) {
+              const updatedPinned = [...pinnedWardrobeTagsRef.current, tag];
+              pinnedWardrobeTagsRef.current = updatedPinned;
+              setPinnedWardrobeTags(updatedPinned);
+              void setStudioMeta("pinnedWardrobeTags", updatedPinned);
+            }
+          },
+        }
+      );
+    },
+    [pushToast]
+  );
+
+  const refreshWardrobePrices = useCallback(async () => {
+    const items = [...wardrobeMapRef.current.values()];
+    if (items.length === 0) return;
+
+    try {
+      const updatedRecords: SavedWardrobeItem[] = [];
+      const next = new Map(wardrobeMapRef.current);
+      const now = Date.now();
+
+      for (let i = 0; i < items.length; i += 100) {
+        const chunk = items.slice(i, i + 100);
+        const res = await fetch("/api/catalog/refresh-prices", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: chunk.map((c) => ({ id: c.id, itemType: c.itemType })),
+          }),
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as {
+          items?: Record<
+            string,
+            {
+              price: number | null;
+              isOffSale: boolean | null;
+              creatorName?: string | null;
+              name?: string;
+              thumbnailUrl?: string | null;
+            }
+          >;
+        };
+        for (const [key, patch] of Object.entries(data.items || {})) {
+          const existing = next.get(key);
+          if (!existing) continue;
+          const merged: SavedWardrobeItem = {
+            ...existing,
+            name: patch.name || existing.name,
+            creatorName: patch.creatorName ?? existing.creatorName,
+            price: patch.price,
+            isOffSale: patch.isOffSale,
+            thumbnailUrl: patch.thumbnailUrl || existing.thumbnailUrl,
+            priceCheckedAt: now,
+          };
+          next.set(key, merged);
+          updatedRecords.push(merged);
+        }
+      }
+
+      if (updatedRecords.length > 0) {
+        wardrobeMapRef.current = next;
+        setWardrobeMap(next);
+        void putWardrobeItemsInDb(updatedRecords);
+      }
+      pushToast(`Refreshed ${updatedRecords.length} accessory prices`, "success");
+    } catch {
+      pushToast("Failed to refresh accessory prices", "error");
+    }
+  }, [pushToast]);
+
+  // ---------------------------------------------------------------------------
+  // Saved Outfits (Snapshots & Custom Outfits) CRUD & Tags
+  // ---------------------------------------------------------------------------
+
+  const restoreRemovedOutfits = useCallback(
+    (removed: CustomOutfit[]) => {
+      if (removed.length === 0) return;
+      const next = new Map(outfitsMapRef.current);
+      for (const item of removed) next.set(item.id, item);
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb(removed);
+      pushToast(
+        removed.length === 1
+          ? `Restored "${removed[0].name}"`
+          : `Restored ${removed.length} saved outfits`,
+        "success"
+      );
+    },
+    [pushToast]
+  );
+
+  const removeOutfitsWithUndo = useCallback(
+    (ids: string[], customLabel?: string) => {
+      const removed: CustomOutfit[] = [];
+      const next = new Map(outfitsMapRef.current);
+      for (const id of ids) {
+        const existing = next.get(id);
+        if (existing) {
+          removed.push(existing);
+          next.delete(id);
+        }
+      }
+      if (removed.length === 0) return;
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void deleteOutfitsFromDb(removed.map((r) => r.id));
+
+      const msg =
+        customLabel ??
+        (removed.length === 1
+          ? `Deleted outfit "${removed[0].name}"`
+          : `Deleted ${removed.length} outfits`);
+      pushToast(msg, "default", {
+        label: "Undo",
+        onClick: () => restoreRemovedOutfits(removed),
+      });
+    },
+    [pushToast, restoreRemovedOutfits]
+  );
+
+  const saveCustomOutfit = useCallback((outfit: CustomOutfit) => {
+    const clean = { ...outfit } as CustomOutfit & { source?: unknown };
+    if ("source" in clean) delete clean.source;
+    const next = new Map(outfitsMapRef.current);
+    next.set(clean.id, clean);
+    outfitsMapRef.current = next;
+    setOutfitsMap(next);
+    void putOutfitsInDb([clean]);
+  }, []);
+
+  const renderOutfitThumbnail = useCallback(
+    async (
+      outfitId: string,
+      opts?: { forceRefresh?: boolean; silent?: boolean }
+    ): Promise<string | null> => {
+      const target = outfitsMapRef.current.get(outfitId);
+      if (!target) return null;
+      if (renderingOutfitIdsRef.current.has(outfitId)) return null;
+
+      const nextSet = new Set(renderingOutfitIdsRef.current);
+      nextSet.add(outfitId);
+      renderingOutfitIdsRef.current = nextSet;
+      setRenderingOutfitIds(nextSet);
+
+      try {
+        const res = await fetch("/api/outfits/render", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "2d",
+            size: "420x420",
+            recipe: target.recipe,
+            forceRefresh: Boolean(opts?.forceRefresh),
+          }),
+        });
+
+        const data = (await res.json().catch(() => ({}))) as Partial<OutfitRender2DResponse> & {
+          error?: string;
+          code?: string;
+        };
+
+        if (!res.ok || !data.dataUrl) {
+          if (!opts?.silent) {
+            if (res.status === 401 || data.code === "MISSING_COOKIE" || data.code === "INVALID_COOKIE") {
+              pushToast(
+                "Connect your Roblox account to render this outfit",
+                "error",
+                {
+                  label: "Connect",
+                  onClick: () => setAccountOpen(true),
+                }
+              );
+            } else {
+              pushToast(data.error || `Failed to render outfit (HTTP ${res.status})`, "error");
+            }
+          }
+          return null;
+        }
+
+        const compressed = await compressDataUrlToWebP(data.dataUrl);
+        const latest = outfitsMapRef.current.get(outfitId);
+        if (!latest) return compressed;
+
+        const updated: CustomOutfit = {
+          ...latest,
+          thumbnailDataUrl: compressed,
+          thumbnailMode: "roblox-render",
+        };
+        const nextMap = new Map(outfitsMapRef.current);
+        nextMap.set(outfitId, updated);
+        outfitsMapRef.current = nextMap;
+        setOutfitsMap(nextMap);
+        void putOutfitsInDb([updated]);
+
+        if (!opts?.silent) {
+          pushToast(`Rendered "${updated.name}"`, "success");
+        }
+        return compressed;
+      } catch (err) {
+        if (!opts?.silent) {
+          pushToast(err instanceof Error ? err.message : "Failed to render outfit", "error");
+        }
+        return null;
+      } finally {
+        const cleaned = new Set(renderingOutfitIdsRef.current);
+        cleaned.delete(outfitId);
+        renderingOutfitIdsRef.current = cleaned;
+        setRenderingOutfitIds(cleaned);
+      }
+    },
+    [pushToast]
+  );
+
+  const snapshotPlayerOutfit = useCallback(
+    async (
+      user: AvatarUser,
+      opts?: { name?: string; onAction?: (outfit: CustomOutfit) => void; actionLabel?: string }
+    ): Promise<CustomOutfit | null> => {
+      try {
+        const res = await fetch(`/api/users/${user.id}/avatar-spec`);
+        const data = (await res.json().catch(() => ({}))) as Partial<AvatarSpecResponse> & {
+          error?: string;
+        };
+        if (!res.ok || !data.recipe) {
+          throw new Error(data.error || `Failed to copy avatar outfit (HTTP ${res.status})`);
+        }
+
+        const now = Date.now();
+        const defaultName = data.user?.username || user.username || data.user?.displayName || "Outfit";
+        const chosenName = opts?.name?.trim() || defaultName;
+
+        const outfit: CustomOutfit = {
+          id: crypto.randomUUID(),
+          name: chosenName,
+          createdAt: now,
+          updatedAt: now,
+          favorite: false,
+          tags: [],
+          note: "",
+          thumbnailDataUrl: null,
+          thumbnailMode: "roblox-render",
+          recipe: data.recipe,
+          revisions: [],
+        };
+
+        const next = new Map(outfitsMapRef.current);
+        next.set(outfit.id, outfit);
+        outfitsMapRef.current = next;
+        setOutfitsMap(next);
+        void putOutfitsInDb([outfit]);
+
+        // Generate actual render strictly from the outfit's copied recipe
+        void renderOutfitThumbnail(outfit.id, { silent: true });
+
+        pushToast(
+          `Saved outfit "${outfit.name}"`,
+          "success",
+          opts?.onAction
+            ? {
+                label: opts.actionLabel || "View",
+                onClick: () => opts.onAction?.(outfit),
+              }
+            : undefined
+        );
+        return outfit;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "Failed to save outfit", "error");
+        return null;
+      }
+    },
+    [pushToast, renderOutfitThumbnail]
+  );
+
+  const snapshotRobloxOutfit = useCallback(
+    async (
+      outfitId: number,
+      opts?: {
+        name?: string;
+        fallbackName?: string;
+        onAction?: (outfit: CustomOutfit) => void;
+        actionLabel?: string;
+      }
+    ): Promise<CustomOutfit | null> => {
+      try {
+        const res = await fetch(`/api/outfits/${outfitId}`);
+        const data = (await res.json().catch(() => ({}))) as Partial<RobloxOutfitSpecResponse> & {
+          error?: string;
+        };
+        if (!res.ok || !data.recipe) {
+          throw new Error(data.error || `Failed to load Roblox outfit (HTTP ${res.status})`);
+        }
+
+        const now = Date.now();
+        const chosenName =
+          opts?.name?.trim() || data.name || opts?.fallbackName || `Outfit ${outfitId}`;
+
+        const outfit: CustomOutfit = {
+          id: crypto.randomUUID(),
+          name: chosenName,
+          createdAt: now,
+          updatedAt: now,
+          favorite: false,
+          tags: [],
+          note: "",
+          thumbnailDataUrl: null,
+          thumbnailMode: "roblox-render",
+          recipe: data.recipe,
+          revisions: [],
+        };
+
+        const next = new Map(outfitsMapRef.current);
+        next.set(outfit.id, outfit);
+        outfitsMapRef.current = next;
+        setOutfitsMap(next);
+        void putOutfitsInDb([outfit]);
+
+        // Generate actual render strictly from the outfit's copied recipe
+        void renderOutfitThumbnail(outfit.id, { silent: true });
+
+        pushToast(
+          `Saved outfit "${outfit.name}"`,
+          "success",
+          opts?.onAction
+            ? {
+                label: opts.actionLabel || "View",
+                onClick: () => opts.onAction?.(outfit),
+              }
+            : undefined
+        );
+        return outfit;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "Failed to save outfit", "error");
+        return null;
+      }
+    },
+    [pushToast, renderOutfitThumbnail]
+  );
+
+  const updateOutfitMeta = useCallback(
+    (
+      id: string,
+      patch: { name?: string; favorite?: boolean; tags?: string[]; note?: string }
+    ) => {
+      const existing = outfitsMapRef.current.get(id);
+      if (!existing) return;
+      const updated: CustomOutfit = {
+        ...existing,
+        ...patch,
+        updatedAt: patch.name !== undefined ? Date.now() : existing.updatedAt,
+      };
+      const next = new Map(outfitsMapRef.current);
+      next.set(id, updated);
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb([updated]);
+    },
+    []
+  );
+
+  const toggleOutfitTag = useCallback((id: string, rawTag: string) => {
+    const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+    if (!clean) return;
+    const existing = outfitsMapRef.current.get(id);
+    if (!existing) return;
+    const tags = existing.tags || [];
+    const nextTags = tags.includes(clean) ? tags.filter((t) => t !== clean) : [...tags, clean];
+    const updated: CustomOutfit = { ...existing, tags: nextTags };
+    const next = new Map(outfitsMapRef.current);
+    next.set(id, updated);
+    outfitsMapRef.current = next;
+    setOutfitsMap(next);
+    void putOutfitsInDb([updated]);
+  }, []);
+
+  const bulkAddOutfitTag = useCallback(
+    (ids: string[], rawTag: string) => {
+      const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!clean || ids.length === 0) return;
+      const next = new Map(outfitsMapRef.current);
+      const changed: CustomOutfit[] = [];
+      for (const id of ids) {
+        const item = next.get(id);
+        if (!item) continue;
+        const tags = item.tags || [];
+        if (!tags.includes(clean)) {
+          const updated = { ...item, tags: [...tags, clean] };
+          next.set(id, updated);
+          changed.push(updated);
+        }
+      }
+      if (changed.length === 0) return;
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb(changed);
+      pushToast(`Tagged ${ids.length} outfit${ids.length === 1 ? "" : "s"} with #${clean}`, "success");
+    },
+    [pushToast]
+  );
+
+  const bulkRemoveOutfitTag = useCallback(
+    (ids: string[], rawTag: string) => {
+      const clean = rawTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!clean || ids.length === 0) return;
+      const next = new Map(outfitsMapRef.current);
+      const changed: CustomOutfit[] = [];
+      for (const id of ids) {
+        const item = next.get(id);
+        if (!item) continue;
+        const tags = item.tags || [];
+        if (tags.includes(clean)) {
+          const updated = { ...item, tags: tags.filter((t) => t !== clean) };
+          next.set(id, updated);
+          changed.push(updated);
+        }
+      }
+      if (changed.length === 0) return;
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb(changed);
+      pushToast(`Removed #${clean} from ${ids.length} outfit${ids.length === 1 ? "" : "s"}`);
+    },
+    [pushToast]
+  );
+
+  const clearAllOutfits = useCallback(() => {
+    const allIds = [...outfitsMapRef.current.keys()];
+    if (allIds.length === 0) return;
+    removeOutfitsWithUndo(
+      allIds,
+      `Cleared all ${allIds.length} saved outfit${allIds.length === 1 ? "" : "s"}`
+    );
+  }, [removeOutfitsWithUndo]);
+
+  const togglePinOutfitTag = useCallback((tag: string) => {
+    const prev = pinnedOutfitTagsRef.current;
+    const next = prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag];
+    pinnedOutfitTagsRef.current = next;
+    setPinnedOutfitTags(next);
+    void setStudioMeta("pinnedOutfitTags", next);
+  }, []);
+
+  const renameOutfitTagGlobally = useCallback(
+    (oldTag: string, rawNewTag: string): { newTag: string; touched: number } | null => {
+      const newTag = rawNewTag.trim().replace(/^#+/, "").toLowerCase();
+      if (!newTag || newTag === oldTag) return null;
+      let merged = false;
+      const changed: CustomOutfit[] = [];
+      const next = new Map(outfitsMapRef.current);
+      for (const [id, item] of next) {
+        const tags = item.tags || [];
+        if (tags.includes(newTag)) merged = true;
+        if (!tags.includes(oldTag)) continue;
+        const replaced = tags.map((t) => (t === oldTag ? newTag : t));
+        const updated = { ...item, tags: [...new Set(replaced)] };
+        next.set(id, updated);
+        changed.push(updated);
+      }
+      if (changed.length === 0) return null;
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb(changed);
+
+      if (pinnedOutfitTagsRef.current.includes(oldTag)) {
+        const updatedPinned = [
+          ...new Set(pinnedOutfitTagsRef.current.map((t) => (t === oldTag ? newTag : t))),
+        ];
+        pinnedOutfitTagsRef.current = updatedPinned;
+        setPinnedOutfitTags(updatedPinned);
+        void setStudioMeta("pinnedOutfitTags", updatedPinned);
+      }
+
+      pushToast(
+        merged ? `Merged #${oldTag} into #${newTag}` : `Renamed #${oldTag} to #${newTag}`,
+        "success"
+      );
+      return { newTag, touched: changed.length };
+    },
+    [pushToast]
+  );
+
+  const deleteOutfitTagGlobally = useCallback(
+    (tag: string) => {
+      const affectedIds: string[] = [];
+      const changed: CustomOutfit[] = [];
+      const next = new Map(outfitsMapRef.current);
+      for (const [id, item] of next) {
+        const tags = item.tags || [];
+        if (!tags.includes(tag)) continue;
+        affectedIds.push(id);
+        const updated = { ...item, tags: tags.filter((t) => t !== tag) };
+        next.set(id, updated);
+        changed.push(updated);
+      }
+      if (affectedIds.length === 0) return;
+
+      const wasPinned = pinnedOutfitTagsRef.current.includes(tag);
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb(changed);
+
+      if (wasPinned) {
+        const updatedPinned = pinnedOutfitTagsRef.current.filter((t) => t !== tag);
+        pinnedOutfitTagsRef.current = updatedPinned;
+        setPinnedOutfitTags(updatedPinned);
+        void setStudioMeta("pinnedOutfitTags", updatedPinned);
+      }
+
+      pushToast(
+        `Deleted #${tag} from ${affectedIds.length} outfit${affectedIds.length === 1 ? "" : "s"}`,
+        "default",
+        {
+          label: "Undo",
+          onClick: () => {
+            const restored = new Map(outfitsMapRef.current);
+            const restoredItems: CustomOutfit[] = [];
+            for (const id of affectedIds) {
+              const item = restored.get(id);
+              if (!item) continue;
+              const tags = item.tags || [];
+              if (!tags.includes(tag)) {
+                const updated = { ...item, tags: [...tags, tag] };
+                restored.set(id, updated);
+                restoredItems.push(updated);
+              }
+            }
+            outfitsMapRef.current = restored;
+            setOutfitsMap(restored);
+            void putOutfitsInDb(restoredItems);
+            if (wasPinned && !pinnedOutfitTagsRef.current.includes(tag)) {
+              const updatedPinned = [...pinnedOutfitTagsRef.current, tag];
+              pinnedOutfitTagsRef.current = updatedPinned;
+              setPinnedOutfitTags(updatedPinned);
+              void setStudioMeta("pinnedOutfitTags", updatedPinned);
+            }
+          },
+        }
+      );
+    },
+    [pushToast]
+  );
+
+  const refreshOutfitPrices = useCallback(
+    async (targetOutfitId?: string) => {
+      const outfits = targetOutfitId
+        ? [outfitsMapRef.current.get(targetOutfitId)].filter(Boolean) as CustomOutfit[]
+        : [...outfitsMapRef.current.values()];
+      if (outfits.length === 0) return;
+
+      const uniqueAssetIds = new Set<number>();
+      for (const o of outfits) {
+        for (const item of o.recipe.items) {
+          if (item.assetId > 0) uniqueAssetIds.add(item.assetId);
+        }
+      }
+      const allIds = [...uniqueAssetIds];
+      if (allIds.length === 0) return;
+
+      try {
+        const refreshedMap: Record<
+          string,
+          {
+            price: number | null;
+            isOffSale: boolean | null;
+            creatorName?: string | null;
+            name?: string;
+            thumbnailUrl?: string | null;
+          }
+        > = {};
+
+        for (let i = 0; i < allIds.length; i += 100) {
+          const chunk = allIds.slice(i, i + 100);
+          const res = await fetch("/api/catalog/refresh-prices", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              items: chunk.map((id) => ({ id, itemType: "Asset" })),
+            }),
+          });
+          if (!res.ok) continue;
+          const data = (await res.json()) as { items?: typeof refreshedMap };
+          Object.assign(refreshedMap, data.items || {});
+        }
+
+        const now = Date.now();
+        const next = new Map(outfitsMapRef.current);
+        const changedOutfits: CustomOutfit[] = [];
+
+        for (const outfit of outfits) {
+          let touched = false;
+          const nextItems = outfit.recipe.items.map((entry) => {
+            const patch = refreshedMap[`Asset:${entry.assetId}`];
+            if (!patch) return entry;
+            touched = true;
+            return {
+              ...entry,
+              cached: {
+                name: patch.name || entry.cached?.name || `Asset ${entry.assetId}`,
+                creatorName: patch.creatorName ?? entry.cached?.creatorName ?? null,
+                price: patch.price,
+                isOffSale: patch.isOffSale,
+                thumbnailUrl: patch.thumbnailUrl || entry.cached?.thumbnailUrl || null,
+                priceCheckedAt: now,
+              },
+            };
+          });
+          if (touched) {
+            const updated: CustomOutfit = {
+              ...outfit,
+              recipe: { ...outfit.recipe, items: nextItems },
+            };
+            next.set(outfit.id, updated);
+            changedOutfits.push(updated);
+          }
+        }
+
+        if (changedOutfits.length > 0) {
+          outfitsMapRef.current = next;
+          setOutfitsMap(next);
+          void putOutfitsInDb(changedOutfits);
+        }
+        pushToast("Refreshed outfit item prices", "success");
+      } catch {
+        pushToast("Failed to refresh outfit prices", "error");
+      }
+    },
+    [pushToast]
+  );
+
+  const allOutfitItems = useMemo(() => [...outfitsMap.values()], [outfitsMap]);
+  const allWardrobeItems = useMemo(() => [...wardrobeMap.values()], [wardrobeMap]);
+
+  const pinnedOutfitTagsSet = useMemo(() => new Set(pinnedOutfitTags), [pinnedOutfitTags]);
+  const allOutfitTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of allOutfitItems) {
+      for (const t of item.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
+    }
+    return [...counts.entries()]
+      .map(([tag, count]) => ({ tag, count, pinned: pinnedOutfitTagsSet.has(tag) }))
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) ||
+          b.count - a.count ||
+          a.tag.localeCompare(b.tag)
+      );
+  }, [allOutfitItems, pinnedOutfitTagsSet]);
+
+  const pinnedWardrobeTagsSet = useMemo(() => new Set(pinnedWardrobeTags), [pinnedWardrobeTags]);
+  const allWardrobeTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of allWardrobeItems) {
+      for (const t of item.tags || []) counts.set(t, (counts.get(t) || 0) + 1);
+    }
+    return [...counts.entries()]
+      .map(([tag, count]) => ({ tag, count, pinned: pinnedWardrobeTagsSet.has(tag) }))
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) ||
+          b.count - a.count ||
+          a.tag.localeCompare(b.tag)
+      );
+  }, [allWardrobeItems, pinnedWardrobeTagsSet]);
+
   const thumbType = prefs.thumbSize === "150x150" ? "AvatarHeadShot" : "Avatar";
   const thumbSpecKey = `${thumbType}:${prefs.thumbSize}`;
   const activeBookmarkOverrides = bookmarkThumbOverrides[thumbSpecKey];
@@ -901,11 +2130,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         setPrefs(applied.prefs);
         savedMapRef.current = applied.bookmarks;
         setSavedMap(applied.bookmarks);
+        outfitsMapRef.current = applied.outfits;
         setOutfitsMap(applied.outfits);
+        wardrobeMapRef.current = applied.wardrobeItems;
         setWardrobeMap(applied.wardrobeItems);
         pinnedTagsRef.current = applied.pinnedTags;
         setPinnedTags(applied.pinnedTags);
+        pinnedOutfitTagsRef.current = applied.pinnedOutfitTags;
         setPinnedOutfitTags(applied.pinnedOutfitTags);
+        pinnedWardrobeTagsRef.current = applied.pinnedWardrobeTags;
         setPinnedWardrobeTags(applied.pinnedWardrobeTags);
 
         pushToast(
@@ -964,9 +2197,43 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     updateBookmarkedAvatarUrl,
     replaceSavedBookmarksMap,
     outfitsMap,
-    wardrobeMap,
+    outfitsMapRef,
+    allOutfitItems,
+    allOutfitTags,
     pinnedOutfitTags,
+    renderingOutfitIds,
+    renderOutfitThumbnail,
+    saveCustomOutfit,
+    snapshotPlayerOutfit,
+    snapshotRobloxOutfit,
+    updateOutfitMeta,
+    toggleOutfitTag,
+    bulkAddOutfitTag,
+    bulkRemoveOutfitTag,
+    removeOutfitsWithUndo,
+    clearAllOutfits,
+    togglePinOutfitTag,
+    renameOutfitTagGlobally,
+    deleteOutfitTagGlobally,
+    refreshOutfitPrices,
+    wardrobeMap,
+    wardrobeMapRef,
+    allWardrobeItems,
+    allWardrobeTags,
     pinnedWardrobeTags,
+    saveItemsToWardrobe,
+    toggleWardrobeItem,
+    addWardrobeByInput,
+    updateWardrobeItemMeta,
+    toggleWardrobeItemTag,
+    bulkAddWardrobeTag,
+    bulkRemoveWardrobeTag,
+    removeWardrobeItemsWithUndo,
+    clearAllWardrobeItems,
+    togglePinWardrobeTag,
+    renameWardrobeTagGlobally,
+    deleteWardrobeTagGlobally,
+    refreshWardrobePrices,
     activeOutfitDraft,
     branches,
     setBranches,

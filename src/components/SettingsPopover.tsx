@@ -132,7 +132,7 @@ export function SettingsPopover({
           <div className="popover-row">
             <span className="popover-label">Studio Data Backup (IndexedDB)</span>
             <span style={{ fontSize: "0.7rem", color: "var(--muted)" }}>
-              {counts.bookmarks}P · {counts.outfits}O · {counts.wardrobe}W
+              {counts.bookmarks}P · {counts.outfits}O · {counts.wardrobe}A
             </span>
           </div>
 

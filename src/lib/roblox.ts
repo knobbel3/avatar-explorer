@@ -4,10 +4,20 @@ import type {
   Avatar3DManifestResponse,
   AvatarDetailsResponse,
   AvatarSize,
+  AvatarSpecResponse,
   AvatarUser,
+  CatalogItemSummaryResponse,
   FriendsMode,
   FriendsPageResponse,
+  OutfitAssetEntry,
+  OutfitBodyColors,
+  OutfitEmoteEntry,
+  OutfitItemAdjustment,
+  OutfitRecipe,
+  OutfitRenderResponse,
+  OutfitScales,
   OutfitSummary,
+  RobloxOutfitSpecResponse,
   SearchUsersResponse,
   ThumbnailType,
   Vec3,
@@ -842,8 +852,32 @@ interface AvatarApiPayload {
   assets?: Array<{
     id: number;
     name: string;
-    assetType?: { name?: string };
+    assetType?: { id?: number; name?: string };
   }>;
+}
+
+const NON_WEARABLE_ANIMATION_TYPE_IDS = new Set([
+  24, // Animation
+  48, // ClimbAnimation
+  49, // DeathAnimation
+  50, // FallAnimation
+  51, // IdleAnimation
+  52, // JumpAnimation
+  53, // RunAnimation
+  54, // SwimAnimation
+  55, // WalkAnimation
+  56, // PoseAnimation
+  61, // EmoteAnimation
+  78, // MoodAnimation
+]);
+
+function isNonWearableAnimationAsset(assetType?: { id?: number; name?: string }): boolean {
+  if (!assetType) return false;
+  if (typeof assetType.id === "number" && NON_WEARABLE_ANIMATION_TYPE_IDS.has(assetType.id)) {
+    return true;
+  }
+  const name = assetType.name?.trim() || "";
+  return name === "Animation" || /Animation$/i.test(name);
 }
 
 interface CatalogItemDetail {
@@ -870,8 +904,9 @@ export async function getAvatarDetails(userId: number): Promise<AvatarDetailsRes
     throw new RobloxApiError("User not found", userRes.status || 404);
   }
 
-  const assets = avatarRes.ok && avatarRes.data?.assets ? avatarRes.data.assets : [];
-  const assetIds = assets.map((a) => a.id);
+  const rawAssets = avatarRes.ok && avatarRes.data?.assets ? avatarRes.data.assets : [];
+  const assets = rawAssets.filter((a) => !isNonWearableAnimationAsset(a.assetType));
+  const assetIds = assets.map((a) => a.id).filter((id) => Number.isFinite(id) && id > 0);
 
   const [catalogRes, assetThumbs] = await Promise.all([
     assetIds.length
@@ -890,15 +925,33 @@ export async function getAvatarDetails(userId: number): Promise<AvatarDetailsRes
     }
   }
 
+  // Fallback to zero-auth economy endpoint when catalog/items/details returns 403 without CSRF
+  const missingIds = assetIds.filter((id) => !catalogMap.has(id)).slice(0, 25);
+  const econMap = new Map<number, Awaited<ReturnType<typeof fetchEconomyAssetSummary>>>();
+  if (missingIds.length > 0) {
+    const econResults = await Promise.all(
+      missingIds.map(async (id) => [id, await fetchEconomyAssetSummary(id)] as const)
+    );
+    for (const [id, info] of econResults) {
+      if (info) econMap.set(id, info);
+    }
+  }
+
   const wornItems: WornItem[] = assets.map((a) => {
     const cat = catalogMap.get(a.id);
+    const econ = econMap.get(a.id);
+    const assetType =
+      a.assetType?.name ||
+      (a.assetType?.id ? ASSET_TYPE_ID_NAMES[a.assetType.id] : undefined) ||
+      econ?.assetType ||
+      "Asset";
     return {
       id: a.id,
-      name: cat?.name || a.name,
-      assetType: a.assetType?.name || "Asset",
-      creatorName: cat?.creatorName || null,
-      price: cat?.price ?? null,
-      isOffSale: cat?.isOffSale ?? null,
+      name: cat?.name || econ?.name || a.name,
+      assetType,
+      creatorName: cat?.creatorName ?? econ?.creatorName ?? null,
+      price: cat ? (cat.price ?? null) : (econ?.price ?? null),
+      isOffSale: cat ? (cat.isOffSale ?? null) : (econ?.isOffSale ?? null),
       thumbnailUrl: assetThumbs.get(a.id) || null,
       catalogUrl: `https://www.roblox.com/catalog/${a.id}`,
     };
@@ -1147,4 +1200,988 @@ export async function getAvatar3D(userId: number, cookie: string): Promise<Avata
 
   setCached(cacheKey, payload, 15 * 60 * 1000);
   return payload;
+}
+
+
+// ---------------------------------------------------------------------------
+// Read-Only Avatar Spec, Roblox Outfit Details & Catalog Asset Metadata
+// ---------------------------------------------------------------------------
+
+const ASSET_TYPE_ID_NAMES: Record<number, string> = {
+  2: "TShirt",
+  8: "Hat",
+  11: "Shirt",
+  12: "Pants",
+  17: "Head",
+  18: "Face",
+  19: "Gear",
+  24: "Animation",
+  27: "Torso",
+  28: "RightArm",
+  29: "LeftArm",
+  30: "LeftLeg",
+  31: "RightLeg",
+  41: "HairAccessory",
+  42: "FaceAccessory",
+  43: "NeckAccessory",
+  44: "ShoulderAccessory",
+  45: "FrontAccessory",
+  46: "BackAccessory",
+  47: "WaistAccessory",
+  48: "ClimbAnimation",
+  49: "DeathAnimation",
+  50: "FallAnimation",
+  51: "IdleAnimation",
+  52: "JumpAnimation",
+  53: "RunAnimation",
+  54: "SwimAnimation",
+  55: "WalkAnimation",
+  56: "PoseAnimation",
+  61: "EmoteAnimation",
+  64: "TShirtAccessory",
+  65: "ShirtAccessory",
+  66: "PantsAccessory",
+  67: "JacketAccessory",
+  68: "SweaterAccessory",
+  69: "ShortsAccessory",
+  70: "LeftShoeAccessory",
+  71: "RightShoeAccessory",
+  72: "DressSkirtAccessory",
+  76: "EyebrowAccessory",
+  77: "EyelashAccessory",
+  78: "MoodAnimation",
+  79: "DynamicHead",
+  88: "FaceMakeup",
+  89: "LipMakeup",
+  90: "EyeMakeup",
+};
+
+const DEFAULT_BODY_COLORS: OutfitBodyColors = {
+  head: "#A3A2A5",
+  torso: "#A3A2A5",
+  leftArm: "#A3A2A5",
+  rightArm: "#A3A2A5",
+  leftLeg: "#A3A2A5",
+  rightLeg: "#A3A2A5",
+};
+
+const DEFAULT_SCALES: OutfitScales = {
+  height: 1,
+  width: 1,
+  head: 1,
+  depth: 1,
+  proportion: 0,
+  bodyType: 0,
+};
+
+function normalizeHexColor(raw: string | undefined, fallback = "#A3A2A5"): string {
+  if (!raw) return fallback;
+  const cleaned = raw.trim().replace(/^#+/, "");
+  if (/^[0-9A-Fa-f]{6}$/.test(cleaned)) {
+    return `#${cleaned.toUpperCase()}`;
+  }
+  return fallback;
+}
+
+interface RobloxV2AssetPayload {
+  id: number;
+  name?: string;
+  assetType?: { id?: number; name?: string };
+  meta?: {
+    order?: number;
+    puffiness?: number;
+    version?: number;
+    position?: { X?: number; Y?: number; Z?: number; x?: number; y?: number; z?: number };
+    rotation?: { X?: number; Y?: number; Z?: number; x?: number; y?: number; z?: number };
+    scale?: { X?: number; Y?: number; Z?: number; x?: number; y?: number; z?: number };
+  };
+}
+
+interface RobloxAvatarV2Payload {
+  playerAvatarType?: string;
+  scales?: Partial<OutfitScales>;
+  bodyColor3s?: {
+    headColor3?: string;
+    torsoColor3?: string;
+    leftArmColor3?: string;
+    rightArmColor3?: string;
+    leftLegColor3?: string;
+    rightLegColor3?: string;
+  };
+  assets?: RobloxV2AssetPayload[];
+  emotes?: Array<{
+    assetId?: number;
+    assetName?: string;
+    position?: number;
+  }>;
+  defaultShirtApplied?: boolean;
+  defaultPantsApplied?: boolean;
+}
+
+interface EconomyAssetDetailPayload {
+  AssetId?: number;
+  Name?: string;
+  AssetTypeId?: number;
+  Creator?: { Name?: string };
+  PriceInRobux?: number | null;
+  IsForSale?: boolean;
+  CollectiblesItemDetails?: {
+    CollectibleLowestResalePrice?: number | null;
+    IsForSale?: boolean;
+  } | null;
+}
+
+function normalizeVec3(
+  raw?: { X?: number; Y?: number; Z?: number; x?: number; y?: number; z?: number }
+): Vec3 | undefined {
+  if (!raw) return undefined;
+  const x = raw.x ?? raw.X;
+  const y = raw.y ?? raw.Y;
+  const z = raw.z ?? raw.Z;
+  if (typeof x === "number" && typeof y === "number" && typeof z === "number") {
+    return { x, y, z };
+  }
+  return undefined;
+}
+
+function extractAssetMeta(raw?: RobloxV2AssetPayload["meta"]): OutfitItemAdjustment | undefined {
+  if (!raw) return undefined;
+  const position = normalizeVec3(raw.position);
+  const rotation = normalizeVec3(raw.rotation);
+  const scale = normalizeVec3(raw.scale);
+  const order = typeof raw.order === "number" && Number.isFinite(raw.order) ? raw.order : undefined;
+  const puffiness =
+    typeof raw.puffiness === "number" && Number.isFinite(raw.puffiness)
+      ? raw.puffiness
+      : undefined;
+  const version =
+    typeof raw.version === "number" && Number.isFinite(raw.version) ? raw.version : undefined;
+  if (
+    !position &&
+    !rotation &&
+    !scale &&
+    order === undefined &&
+    puffiness === undefined &&
+    version === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(position ? { position } : {}),
+    ...(rotation ? { rotation } : {}),
+    ...(scale ? { scale } : {}),
+    ...(order !== undefined ? { order } : {}),
+    ...(puffiness !== undefined ? { puffiness } : {}),
+    ...(version !== undefined ? { version } : {}),
+  };
+}
+
+async function fetchEconomyAssetSummary(assetId: number): Promise<{
+  name: string | null;
+  assetType: string | null;
+  creatorName: string | null;
+  price: number | null;
+  isOffSale: boolean | null;
+} | null> {
+  const cacheKey = `econ-asset:${assetId}`;
+  const cached = getCached<{
+    name: string | null;
+    assetType: string | null;
+    creatorName: string | null;
+    price: number | null;
+    isOffSale: boolean | null;
+  }>(cacheKey);
+  if (cached) return cached;
+
+  const res = await robloxFetch<EconomyAssetDetailPayload>(
+    `https://economy.roblox.com/v2/assets/${assetId}/details`
+  );
+  if (!res.ok || !res.data || !res.data.AssetId) return null;
+
+  const d = res.data;
+  const resale = d.CollectiblesItemDetails?.CollectibleLowestResalePrice ?? null;
+  const isForSale = Boolean(d.IsForSale || d.CollectiblesItemDetails?.IsForSale || resale != null);
+  const price = d.IsForSale ? (d.PriceInRobux ?? 0) : resale;
+  const summary = {
+    name: d.Name || null,
+    assetType: d.AssetTypeId ? ASSET_TYPE_ID_NAMES[d.AssetTypeId] || "Asset" : null,
+    creatorName: d.Creator?.Name || null,
+    price: isForSale ? price : null,
+    isOffSale: !isForSale,
+  };
+  setCached(cacheKey, summary);
+  return summary;
+}
+
+async function buildOutfitRecipeFromV2(
+  payload: RobloxAvatarV2Payload,
+  cookie?: string
+): Promise<OutfitRecipe> {
+  const rigType: "R6" | "R15" = payload.playerAvatarType === "R6" ? "R6" : "R15";
+  const c = payload.bodyColor3s;
+  const bodyColors: OutfitBodyColors = {
+    head: normalizeHexColor(c?.headColor3, DEFAULT_BODY_COLORS.head),
+    torso: normalizeHexColor(c?.torsoColor3, DEFAULT_BODY_COLORS.torso),
+    leftArm: normalizeHexColor(c?.leftArmColor3, DEFAULT_BODY_COLORS.leftArm),
+    rightArm: normalizeHexColor(c?.rightArmColor3, DEFAULT_BODY_COLORS.rightArm),
+    leftLeg: normalizeHexColor(c?.leftLegColor3, DEFAULT_BODY_COLORS.leftLeg),
+    rightLeg: normalizeHexColor(c?.rightLegColor3, DEFAULT_BODY_COLORS.rightLeg),
+  };
+
+  const s = payload.scales;
+  const scales: OutfitScales = {
+    height: typeof s?.height === "number" ? s.height : DEFAULT_SCALES.height,
+    width: typeof s?.width === "number" ? s.width : DEFAULT_SCALES.width,
+    head: typeof s?.head === "number" ? s.head : DEFAULT_SCALES.head,
+    depth: typeof s?.depth === "number" ? s.depth : DEFAULT_SCALES.depth,
+    proportion: typeof s?.proportion === "number" ? s.proportion : DEFAULT_SCALES.proportion,
+    bodyType: typeof s?.bodyType === "number" ? s.bodyType : DEFAULT_SCALES.bodyType,
+  };
+
+  // Lossless: keep EVERY asset (wearables, body parts, makeup, AND animations)
+  const rawAssets = (Array.isArray(payload.assets) ? payload.assets : []).filter(
+    (a) => Number.isFinite(a?.id) && a.id > 0
+  );
+  const assetIds = rawAssets.map((a) => a.id);
+
+  const [catalogRes, assetThumbs] = await Promise.all([
+    assetIds.length
+      ? robloxFetch<{ data?: CatalogItemDetail[] }>(
+          "https://catalog.roblox.com/v1/catalog/items/details",
+          {
+            method: "POST",
+            body: { items: assetIds.map((id) => ({ itemType: "Asset", id })) },
+            cookie,
+          }
+        )
+      : Promise.resolve({ ok: true, status: 200, data: { data: [] as CatalogItemDetail[] } }),
+    batchFetchAssetThumbnails(assetIds, "150x150"),
+  ]);
+
+  const catalogMap = new Map<number, CatalogItemDetail>();
+  if (catalogRes.ok && catalogRes.data?.data) {
+    for (const item of catalogRes.data.data) {
+      catalogMap.set(item.id, item);
+    }
+  }
+
+  // Fallback to zero-auth economy endpoint; prioritize wearable items first (up to 30 assets)
+  const prioritizedMissing = [
+    ...rawAssets.filter((a) => !isNonWearableAnimationAsset(a.assetType)),
+    ...rawAssets.filter((a) => isNonWearableAnimationAsset(a.assetType)),
+  ]
+    .map((a) => a.id)
+    .filter((id) => !catalogMap.has(id))
+    .slice(0, 30);
+
+  const econMap = new Map<
+    number,
+    Awaited<ReturnType<typeof fetchEconomyAssetSummary>>
+  >();
+  if (prioritizedMissing.length > 0) {
+    const econResults = await Promise.all(
+      prioritizedMissing.map(async (id) => [id, await fetchEconomyAssetSummary(id)] as const)
+    );
+    for (const [id, info] of econResults) {
+      if (info) econMap.set(id, info);
+    }
+  }
+
+  const now = Date.now();
+  const items: OutfitAssetEntry[] = rawAssets.map((a) => {
+    const cat = catalogMap.get(a.id);
+    const econ = econMap.get(a.id);
+    const assetType =
+      a.assetType?.name ||
+      (a.assetType?.id ? ASSET_TYPE_ID_NAMES[a.assetType.id] : undefined) ||
+      econ?.assetType ||
+      "Asset";
+
+    return {
+      assetId: a.id,
+      assetType,
+      ...(typeof a.assetType?.id === "number" ? { assetTypeId: a.assetType.id } : {}),
+      meta: extractAssetMeta(a.meta),
+      cached: {
+        name: cat?.name || econ?.name || a.name || `Asset ${a.id}`,
+        creatorName: cat?.creatorName ?? econ?.creatorName ?? null,
+        price: cat ? (cat.price ?? null) : (econ?.price ?? null),
+        isOffSale: cat ? (cat.isOffSale ?? null) : (econ?.isOffSale ?? null),
+        thumbnailUrl: assetThumbs.get(a.id) || null,
+        priceCheckedAt: now,
+      },
+    };
+  });
+
+  const emotes: OutfitEmoteEntry[] | undefined = Array.isArray(payload.emotes)
+    ? payload.emotes
+        .filter((e) => typeof e?.assetId === "number" && e.assetId > 0)
+        .map((e, idx) => ({
+          assetId: e.assetId!,
+          assetName: e.assetName,
+          position: typeof e.position === "number" ? e.position : idx + 1,
+        }))
+    : undefined;
+
+  return {
+    rigType,
+    bodyColors,
+    scales,
+    items,
+    ...(emotes && emotes.length > 0 ? { emotes } : {}),
+    ...(typeof payload.defaultShirtApplied === "boolean"
+      ? { defaultShirtApplied: payload.defaultShirtApplied }
+      : {}),
+    ...(typeof payload.defaultPantsApplied === "boolean"
+      ? { defaultPantsApplied: payload.defaultPantsApplied }
+      : {}),
+  };
+}
+
+export async function getAvatarSpec(
+  userId: number,
+  cookie?: string
+): Promise<AvatarSpecResponse> {
+  const cacheKey = `avatar-spec:${userId}`;
+  const cached = getCached<AvatarSpecResponse>(cacheKey);
+  if (cached) return cached;
+
+  const [userRes, avatarV2Res, outfitsRes, thumbMap] = await Promise.all([
+    robloxFetch<RobloxUserPayload>(`https://users.roblox.com/v1/users/${userId}`),
+    robloxFetch<RobloxAvatarV2Payload>(
+      `https://avatar.roblox.com/v2/avatar/users/${userId}/avatar`
+    ),
+    robloxFetch<{ data?: OutfitSummary[] }>(
+      `https://avatar.roblox.com/v1/users/${userId}/outfits?itemsPerPage=25`
+    ),
+    batchFetchThumbnails([userId], { type: "Avatar", size: "720x720" }),
+  ]);
+
+  if (!userRes.ok || !userRes.data) {
+    throw new RobloxApiError("User not found", userRes.status || 404);
+  }
+  if (!avatarV2Res.ok || !avatarV2Res.data) {
+    throw new RobloxApiError(
+      "Unable to load avatar specification from Roblox",
+      avatarV2Res.status || 502
+    );
+  }
+
+  const recipe = await buildOutfitRecipeFromV2(avatarV2Res.data, cookie);
+  const thumbUrl = thumbMap.get(userId)?.imageUrl || null;
+
+  const result: AvatarSpecResponse = {
+    user: {
+      id: userRes.data.id,
+      username: userRes.data.name,
+      displayName: userRes.data.displayName,
+      description: userRes.data.description || "",
+      hasVerifiedBadge: Boolean(userRes.data.hasVerifiedBadge),
+      avatarUrl: thumbUrl,
+    },
+    thumbnailUrl: thumbUrl,
+    recipe,
+    outfits: outfitsRes.ok ? outfitsRes.data?.data || [] : [],
+  };
+
+  setCached(cacheKey, result);
+  return result;
+}
+
+interface RobloxOutfitV3Payload extends RobloxAvatarV2Payload {
+  id?: number;
+  name?: string;
+}
+
+interface RobloxOutfitV4Payload {
+  outfitModel?: {
+    id?: string | number;
+    name?: string;
+    playerAvatarType?: string;
+    scale?: Partial<OutfitScales>;
+    bodyColors?: {
+      headColor?: string;
+      torsoColor?: string;
+      leftArmColor?: string;
+      rightArmColor?: string;
+      leftLegColor?: string;
+      rightLegColor?: string;
+    };
+    assets?: RobloxV2AssetPayload[];
+  };
+}
+
+export async function getRobloxOutfitSpec(
+  outfitId: number,
+  cookie?: string
+): Promise<RobloxOutfitSpecResponse> {
+  const cacheKey = `outfit-spec:${outfitId}`;
+  const cached = getCached<RobloxOutfitSpecResponse>(cacheKey);
+  if (cached) return cached;
+
+  const [detailsRes, thumbRes] = await Promise.all([
+    robloxFetch<RobloxOutfitV3Payload>(
+      `https://avatar.roblox.com/v3/outfits/${outfitId}/details`
+    ),
+    robloxFetch<{ data?: ThumbnailItem[] }>(
+      `https://thumbnails.roblox.com/v1/users/outfits?userOutfitIds=${outfitId}&size=420x420&format=Png&isCircular=false`
+    ),
+  ]);
+
+  let normalizedPayload: RobloxAvatarV2Payload | null = null;
+  let resolvedId = outfitId;
+  let resolvedName = `Outfit ${outfitId}`;
+
+  if (detailsRes.ok && detailsRes.data) {
+    normalizedPayload = detailsRes.data;
+    resolvedId = detailsRes.data.id || outfitId;
+    resolvedName = detailsRes.data.name || resolvedName;
+  } else {
+    const v4Res = await robloxFetch<RobloxOutfitV4Payload>(
+      `https://avatar.roblox.com/v4/outfits/${outfitId}/details`,
+      { cookie }
+    );
+    const m = v4Res.ok ? v4Res.data?.outfitModel : undefined;
+    if (m) {
+      normalizedPayload = {
+        playerAvatarType: m.playerAvatarType,
+        scales: m.scale,
+        bodyColor3s: m.bodyColors
+          ? {
+              headColor3: m.bodyColors.headColor,
+              torsoColor3: m.bodyColors.torsoColor,
+              leftArmColor3: m.bodyColors.leftArmColor,
+              rightArmColor3: m.bodyColors.rightArmColor,
+              leftLegColor3: m.bodyColors.leftLegColor,
+              rightLegColor3: m.bodyColors.rightLegColor,
+            }
+          : undefined,
+        assets: m.assets,
+      };
+      resolvedId = Number(m.id) || outfitId;
+      resolvedName = m.name || resolvedName;
+    }
+  }
+
+  if (!normalizedPayload) {
+    throw new RobloxApiError(
+      "Roblox outfit not found or unavailable",
+      detailsRes.status || 404
+    );
+  }
+
+  const recipe = await buildOutfitRecipeFromV2(normalizedPayload, cookie);
+  const thumbUrl = thumbRes.data?.data?.[0]?.imageUrl || null;
+
+  const result: RobloxOutfitSpecResponse = {
+    id: resolvedId,
+    name: resolvedName,
+    thumbnailUrl: thumbUrl,
+    recipe,
+  };
+
+  setCached(cacheKey, result);
+  return result;
+}
+
+interface RobloxBundleDetailPayload {
+  id?: number;
+  name?: string;
+  bundleType?: string;
+  creator?: { name?: string };
+  product?: {
+    isForSale?: boolean;
+    priceInRobux?: number | null;
+  };
+}
+
+export async function getCatalogItemSummary(
+  id: number,
+  itemType: "Asset" | "Bundle" = "Asset"
+): Promise<CatalogItemSummaryResponse> {
+  const cacheKey = `catalog-summary:${itemType}:${id}`;
+  const cached = getCached<CatalogItemSummaryResponse>(cacheKey);
+  if (cached) return cached;
+
+  if (itemType === "Bundle") {
+    const [bundleRes, thumbRes] = await Promise.all([
+      robloxFetch<RobloxBundleDetailPayload>(
+        `https://catalog.roblox.com/v1/bundles/${id}/details`
+      ),
+      robloxFetch<{ data?: ThumbnailItem[] }>("https://thumbnails.roblox.com/v1/batch", {
+        method: "POST",
+        body: [
+          {
+            requestId: `${id}:BundleThumbnail:420x420`,
+            type: "BundleThumbnail",
+            targetId: id,
+            format: "webp",
+            size: "420x420",
+          },
+        ],
+      }),
+    ]);
+
+    if (!bundleRes.ok || !bundleRes.data?.id) {
+      throw new RobloxApiError("Bundle not found on Roblox Catalog", bundleRes.status || 404);
+    }
+
+    const b = bundleRes.data;
+    const isForSale = Boolean(b.product?.isForSale);
+    const price = isForSale ? (b.product?.priceInRobux ?? 0) : null;
+    const result: CatalogItemSummaryResponse = {
+      key: `Bundle:${id}`,
+      id,
+      itemType: "Bundle",
+      name: b.name || `Bundle ${id}`,
+      assetType: b.bundleType || "Bundle",
+      creatorName: b.creator?.name || null,
+      price,
+      isOffSale: !isForSale,
+      thumbnailUrl: thumbRes.data?.data?.[0]?.imageUrl || null,
+      catalogUrl: `https://www.roblox.com/bundles/${id}`,
+    };
+    setCached(cacheKey, result);
+    return result;
+  }
+
+  const [econ, thumbMap] = await Promise.all([
+    fetchEconomyAssetSummary(id),
+    batchFetchAssetThumbnails([id], "420x420"),
+  ]);
+
+  if (!econ) {
+    throw new RobloxApiError("Catalog asset not found on Roblox", 404);
+  }
+
+  const result: CatalogItemSummaryResponse = {
+    key: `Asset:${id}`,
+    id,
+    itemType: "Asset",
+    name: econ.name || `Asset ${id}`,
+    assetType: econ.assetType || "Asset",
+    creatorName: econ.creatorName,
+    price: econ.price,
+    isOffSale: econ.isOffSale,
+    thumbnailUrl: thumbMap.get(id) || null,
+    catalogUrl: `https://www.roblox.com/catalog/${id}`,
+  };
+
+  setCached(cacheKey, result);
+  return result;
+}
+
+export async function refreshCatalogPricesBatch(
+  items: Array<{ id: number; itemType: "Asset" | "Bundle" }>,
+  cookie?: string
+): Promise<
+  Record<
+    string,
+    {
+      price: number | null;
+      isOffSale: boolean | null;
+      creatorName?: string | null;
+      name?: string;
+      thumbnailUrl?: string | null;
+    }
+  >
+> {
+  const capped = items.slice(0, 100);
+  const out: Record<
+    string,
+    {
+      price: number | null;
+      isOffSale: boolean | null;
+      creatorName?: string | null;
+      name?: string;
+      thumbnailUrl?: string | null;
+    }
+  > = {};
+
+  const assetIds = [
+    ...new Set(
+      capped.filter((i) => i.itemType === "Asset" && i.id > 0).map((i) => i.id)
+    ),
+  ];
+  const bundleIds = [
+    ...new Set(
+      capped.filter((i) => i.itemType === "Bundle" && i.id > 0).map((i) => i.id)
+    ),
+  ];
+
+  if (assetIds.length > 0) {
+    const [catRes, thumbs] = await Promise.all([
+      robloxFetch<{ data?: CatalogItemDetail[] }>(
+        "https://catalog.roblox.com/v1/catalog/items/details",
+        {
+          method: "POST",
+          body: { items: assetIds.map((id) => ({ itemType: "Asset", id })) },
+          cookie,
+        }
+      ),
+      batchFetchAssetThumbnails(assetIds, "420x420"),
+    ]);
+
+    if (catRes.ok && catRes.data?.data) {
+      for (const item of catRes.data.data) {
+        out[`Asset:${item.id}`] = {
+          name: item.name,
+          creatorName: item.creatorName ?? null,
+          price: item.price ?? null,
+          isOffSale: item.isOffSale ?? null,
+          thumbnailUrl: thumbs.get(item.id) || null,
+        };
+      }
+    }
+
+    const unresolved = assetIds.filter((id) => !(`Asset:${id}` in out)).slice(0, 30);
+    await Promise.all(
+      unresolved.map(async (id) => {
+        cache.delete(`econ-asset:${id}`);
+        const econ = await fetchEconomyAssetSummary(id);
+        if (econ) {
+          out[`Asset:${id}`] = {
+            name: econ.name || undefined,
+            creatorName: econ.creatorName,
+            price: econ.price,
+            isOffSale: econ.isOffSale,
+            thumbnailUrl: thumbs.get(id) || null,
+          };
+        }
+      })
+    );
+  }
+
+  if (bundleIds.length > 0) {
+    await Promise.all(
+      bundleIds.slice(0, 20).map(async (id) => {
+        cache.delete(`catalog-summary:Bundle:${id}`);
+        try {
+          const b = await getCatalogItemSummary(id, "Bundle");
+          out[b.key] = {
+            name: b.name,
+            creatorName: b.creatorName,
+            price: b.price,
+            isOffSale: b.isOffSale,
+            thumbnailUrl: b.thumbnailUrl,
+          };
+        } catch {
+          // ignore single bundle refresh error
+        }
+      })
+    );
+  }
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only Arbitrary Outfit Rendering (POST avatar.roblox.com/v1/avatar/render)
+// ---------------------------------------------------------------------------
+
+const globalForCsrf = globalThis as unknown as {
+  __robloxRenderCsrf?: Map<string, string>;
+};
+const renderCsrfCache = globalForCsrf.__robloxRenderCsrf ?? new Map<string, string>();
+globalForCsrf.__robloxRenderCsrf = renderCsrfCache;
+
+function cookieFingerprint(cookie: string): string {
+  return crypto.createHash("sha256").update(cookie).digest("hex").slice(0, 16);
+}
+
+function clampFinite(val: unknown, fallback: number, min: number, max: number): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  return Math.min(Math.max(val, min), max);
+}
+
+interface RenderApiAsset {
+  id: number;
+  meta?: {
+    position?: { X: number; Y: number; Z: number };
+    rotation?: { X: number; Y: number; Z: number };
+    scale?: { X: number; Y: number; Z: number };
+    order?: number;
+    puffiness?: number;
+    version?: number;
+  };
+}
+
+function buildRenderAvatarDefinition(recipe: OutfitRecipe, includeMeta = true) {
+  const seen = new Set<number>();
+  const assets: RenderApiAsset[] = [];
+
+  for (const item of Array.isArray(recipe.items) ? recipe.items : []) {
+    const id = Math.trunc(Number(item?.assetId));
+    if (!Number.isFinite(id) || id <= 0 || seen.has(id)) continue;
+    seen.add(id);
+
+    const entry: RenderApiAsset = { id };
+    if (includeMeta && item.meta) {
+      const m = item.meta;
+      const metaOut: NonNullable<RenderApiAsset["meta"]> = {};
+      let hasAny = false;
+
+      if (m.position && Number.isFinite(m.position.x) && Number.isFinite(m.position.y) && Number.isFinite(m.position.z)) {
+        metaOut.position = { X: m.position.x, Y: m.position.y, Z: m.position.z };
+        hasAny = true;
+      }
+      if (m.rotation && Number.isFinite(m.rotation.x) && Number.isFinite(m.rotation.y) && Number.isFinite(m.rotation.z)) {
+        metaOut.rotation = { X: m.rotation.x, Y: m.rotation.y, Z: m.rotation.z };
+        hasAny = true;
+      }
+      if (m.scale && Number.isFinite(m.scale.x) && Number.isFinite(m.scale.y) && Number.isFinite(m.scale.z)) {
+        metaOut.scale = { X: m.scale.x, Y: m.scale.y, Z: m.scale.z };
+        hasAny = true;
+      }
+      if (typeof m.order === "number" && Number.isFinite(m.order)) {
+        metaOut.order = m.order;
+        hasAny = true;
+      }
+      if (typeof m.puffiness === "number" && Number.isFinite(m.puffiness)) {
+        metaOut.puffiness = m.puffiness;
+        hasAny = true;
+      }
+      if (hasAny) {
+        metaOut.version = typeof m.version === "number" && Number.isFinite(m.version) ? m.version : 1;
+        entry.meta = metaOut;
+      }
+    }
+
+    assets.push(entry);
+    if (assets.length >= 60) break;
+  }
+
+  const c = recipe.bodyColors || DEFAULT_BODY_COLORS;
+  const s = recipe.scales || DEFAULT_SCALES;
+
+  return {
+    assets,
+    bodyColors: {
+      headColor: normalizeHexColor(c.head, DEFAULT_BODY_COLORS.head),
+      torsoColor: normalizeHexColor(c.torso, DEFAULT_BODY_COLORS.torso),
+      leftArmColor: normalizeHexColor(c.leftArm, DEFAULT_BODY_COLORS.leftArm),
+      rightArmColor: normalizeHexColor(c.rightArm, DEFAULT_BODY_COLORS.rightArm),
+      leftLegColor: normalizeHexColor(c.leftLeg, DEFAULT_BODY_COLORS.leftLeg),
+      rightLegColor: normalizeHexColor(c.rightLeg, DEFAULT_BODY_COLORS.rightLeg),
+    },
+    scales: {
+      height: clampFinite(s.height, DEFAULT_SCALES.height, 0.5, 2.0),
+      width: clampFinite(s.width, DEFAULT_SCALES.width, 0.5, 2.0),
+      head: clampFinite(s.head, DEFAULT_SCALES.head, 0.5, 2.0),
+      depth: clampFinite(s.depth, DEFAULT_SCALES.depth, 0.5, 2.0),
+      proportion: clampFinite(s.proportion, DEFAULT_SCALES.proportion, 0, 1),
+      bodyType: clampFinite(s.bodyType, DEFAULT_SCALES.bodyType, 0, 1),
+    },
+    playerAvatarType: {
+      playerAvatarType: recipe.rigType === "R6" ? "R6" : "R15",
+    },
+  };
+}
+
+async function fetchRenderEndpointWithCsrf(
+  cookie: string,
+  body: Record<string, unknown>
+): Promise<{ ok: boolean; status: number; data: Roblox3DApiResponse | null; rawText: string }> {
+  const fp = cookieFingerprint(cookie);
+  let csrf = renderCsrfCache.get(fp) || "";
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "User-Agent": "Mozilla/5.0",
+      Cookie: `.ROBLOSECURITY=${cookie}`,
+    };
+    if (csrf) {
+      headers["x-csrf-token"] = csrf;
+    }
+
+    const res = await fetch("https://avatar.roblox.com/v1/avatar/render", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      cache: "no-store",
+    });
+
+    const freshCsrf = res.headers.get("x-csrf-token");
+    if (freshCsrf) {
+      csrf = freshCsrf;
+      renderCsrfCache.set(fp, freshCsrf);
+      if (renderCsrfCache.size > 32) {
+        const firstKey = renderCsrfCache.keys().next().value;
+        if (firstKey) renderCsrfCache.delete(firstKey);
+      }
+    }
+
+    if (res.status === 403 && freshCsrf && attempt < 2) {
+      continue;
+    }
+
+    const rawText = await res.text();
+    let data: Roblox3DApiResponse | null = null;
+    try {
+      data = JSON.parse(rawText) as Roblox3DApiResponse;
+    } catch {
+      data = null;
+    }
+
+    return { ok: res.ok, status: res.status, data, rawText };
+  }
+
+  return { ok: false, status: 403, data: null, rawText: "CSRF negotiation failed" };
+}
+
+export async function renderOutfitRecipe(params: {
+  recipe: OutfitRecipe;
+  mode: "2d" | "3d";
+  size?: "420x420" | "720x720";
+  cookie: string;
+  forceRefresh?: boolean;
+}): Promise<OutfitRenderResponse> {
+  const { recipe, mode, cookie, forceRefresh = false } = params;
+  const size: "420x420" | "720x720" = params.size === "720x720" ? "720x720" : "420x420";
+
+  if (!cookie) {
+    throw new RobloxApiError(
+      "Connect your Roblox account in the top bar to render outfits from their recipe.",
+      401,
+      "MISSING_COOKIE"
+    );
+  }
+
+  let includeMeta = true;
+  let avatarDefinition = buildRenderAvatarDefinition(recipe, true);
+
+  const defHash = crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ mode, size, avatarDefinition }))
+    .digest("hex")
+    .slice(0, 24);
+  const cacheKey = `outfit-render:${mode}:${size}:${defHash}`;
+
+  if (!forceRefresh) {
+    const cached = getCached<OutfitRenderResponse>(cacheKey);
+    if (cached) return cached;
+  }
+
+  let imageUrl: string | null = null;
+  for (let attempt = 0; attempt < 9; attempt++) {
+    if (attempt > 0) {
+      await sleep(Math.min(650 + attempt * 200, 1500));
+    }
+
+    const res = await fetchRenderEndpointWithCsrf(cookie, {
+      thumbnailConfig: {
+        thumbnailId: 1,
+        thumbnailType: mode,
+        size,
+      },
+      avatarDefinition,
+    });
+
+    if (res.status === 401) {
+      throw new RobloxApiError(
+        "Your Roblox session expired. Reconnect your account to render outfits.",
+        401,
+        "INVALID_COOKIE"
+      );
+    }
+
+    if (
+      res.status === 400 &&
+      includeMeta &&
+      /InapplicableMeta|Meta/i.test(res.rawText)
+    ) {
+      includeMeta = false;
+      avatarDefinition = buildRenderAvatarDefinition(recipe, false);
+      continue;
+    }
+
+    if (!res.ok || !res.data) {
+      const msg =
+        res.data?.errors?.[0]?.message ||
+        `Roblox outfit render returned HTTP ${res.status}`;
+      throw new RobloxApiError(msg, res.status || 502);
+    }
+
+    if (res.data.state === "Completed" && res.data.imageUrl) {
+      imageUrl = res.data.imageUrl;
+      break;
+    }
+
+    if (res.data.state !== "Pending" && res.data.state !== "InReview") {
+      throw new RobloxApiError(
+        `Outfit render unavailable (${res.data.state || "Error"})`,
+        502
+      );
+    }
+  }
+
+  if (!imageUrl || !isAllowedRobloxCdnUrl(imageUrl)) {
+    throw new RobloxApiError("Outfit render timed out while generating on Roblox", 504);
+  }
+
+  if (mode === "2d") {
+    const imgRes = await fetch(imageUrl, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      cache: "no-store",
+    });
+    if (!imgRes.ok) {
+      throw new RobloxApiError("Failed to download rendered outfit image", 502);
+    }
+    const contentType = (imgRes.headers.get("content-type") || "image/png").split(";")[0];
+    const buf = Buffer.from(await imgRes.arrayBuffer());
+    const dataUrl = `data:${contentType};base64,${buf.toString("base64")}`;
+    const result: OutfitRenderResponse = { mode: "2d", dataUrl, size };
+    setCached(cacheKey, result, 15 * 60 * 1000);
+    return result;
+  }
+
+  // 3D mode: parse manifest + rewrite OBJ/MTL CDN hashes through /api/roblox-cdn
+  const manifestRes = await robloxFetch<Roblox3DManifestJson>(imageUrl);
+  if (!manifestRes.ok || !manifestRes.data?.obj) {
+    throw new RobloxApiError("Failed to load rendered 3D outfit manifest", 502);
+  }
+
+  const m = manifestRes.data;
+  const objUrl = toCdnProxyUrl(m.obj!);
+
+  let mtlText: string | null = null;
+  let doubleSidedMaterials: string[] = [];
+
+  if (m.mtl && m.mtl.trim()) {
+    const mtlCdnUrl = resolveRobloxCdnHash(m.mtl);
+    if (isAllowedRobloxCdnUrl(mtlCdnUrl)) {
+      const mtlFetch = await fetch(mtlCdnUrl, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        cache: "no-store",
+      });
+      if (mtlFetch.ok) {
+        const rawMtl = await mtlFetch.text();
+        const rewritten = rewriteMtlForProxy(rawMtl);
+        mtlText = rewritten.mtlText;
+        doubleSidedMaterials = rewritten.doubleSidedMaterials;
+      }
+    }
+  }
+
+  const manifest: Avatar3DManifestResponse = {
+    userId: 0,
+    camera: {
+      position: m.camera?.position || { x: 0, y: 2.5, z: -6 },
+      direction: m.camera?.direction || { x: 0, y: 0, z: -1 },
+      fov: m.camera?.fov ?? 70,
+    },
+    aabb: {
+      min: m.aabb?.min || { x: -2, y: 0, z: -2 },
+      max: m.aabb?.max || { x: 2, y: 5, z: 2 },
+    },
+    objUrl,
+    mtlText,
+    doubleSidedMaterials,
+  };
+
+  const result: OutfitRenderResponse = { mode: "3d", manifest };
+  setCached(cacheKey, result, 15 * 60 * 1000);
+  return result;
 }
