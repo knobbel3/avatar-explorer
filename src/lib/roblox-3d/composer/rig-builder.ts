@@ -406,9 +406,15 @@ export async function composeOutfitAvatar(
       Promise.all(
         bodyPartItems.map(async (e) => {
           const t = compactType(e.assetType);
-          const fmt: AssetModelFormat | undefined =
-            t === "head" || t === "dynamichead" ? "avatar_meshpart_head" : undefined;
-          return { entry: e, model: await fetchAssetModel(e.assetId, fmt) };
+          const isHead = t === "head" || t === "dynamichead";
+          if (isHead) {
+            const [model, sourceModel] = await Promise.all([
+              fetchAssetModel(e.assetId, "avatar_meshpart_head"),
+              fetchAssetModel(e.assetId),
+            ]);
+            return { entry: e, model, sourceModel };
+          }
+          return { entry: e, model: await fetchAssetModel(e.assetId), sourceModel: null };
         })
       ),
       Promise.all(
@@ -440,19 +446,31 @@ export async function composeOutfitAvatar(
     const customBodyParts = new Map<string, RbxInstance>();
     const customCharacterMeshes = new Map<number, RbxInstance>();
     let headOverrideInst: RbxInstance | null = null;
+    let headBakedMeshId: number | null = null;
     let hasDynamicHead = false;
 
-    for (const { entry, model } of loadedBodyModels) {
+    for (const { entry, model, sourceModel } of loadedBodyModels) {
       if (!model) continue;
       const { parts, characterMeshes } = extractBodyPartInstances(model, recipe.rigType);
       const t = compactType(entry.assetType);
 
       if (t === "dynamichead" || t === "head") {
-        const headInst = parts.get("Head");
+        const headInst = parts.get("Head") || Array.from(parts.values())[0];
         if (headInst) {
           headOverrideInst = headInst;
-          if (t === "dynamichead" || extractSurfaceAppearance(headInst) || getPropAssetId(headInst, "TextureID", "TextureId", "TextureContent")) {
+          if (
+            t === "dynamichead" ||
+            extractSurfaceAppearance(headInst) ||
+            getPropAssetId(headInst, "TextureID", "TextureId", "TextureContent")
+          ) {
             hasDynamicHead = true;
+          }
+          if (sourceModel) {
+            const bakedSm =
+              findFirstDescendantByClass(sourceModel, "SpecialMesh") ||
+              findFirstDescendantByClass(sourceModel, "FileMesh");
+            const bakedId = bakedSm ? getPropAssetId(bakedSm, "MeshId", "MeshContent") : null;
+            if (bakedId) headBakedMeshId = bakedId;
           }
           customBodyParts.set("Head", headInst);
         }
@@ -516,8 +534,16 @@ export async function composeOutfitAvatar(
 
             if (headCustom.className === "MeshPart") {
               part.className = "MeshPart";
-              part.meshId = getPropAssetId(headCustom, "MeshId", "MeshContent");
-              part.initialSize = getPropVec3(headCustom, "InitialSize");
+              const fmtMeshId = getPropAssetId(headCustom, "MeshId", "MeshContent");
+              if (headBakedMeshId && fmtMeshId && headBakedMeshId !== fmtMeshId) {
+                part.meshId = headBakedMeshId;
+                part.fallbackMeshId = fmtMeshId;
+                part.initialSize = null;
+              } else {
+                part.meshId = fmtMeshId;
+                part.fallbackMeshId = null;
+                part.initialSize = getPropVec3(headCustom, "InitialSize");
+              }
               part.originalSize = readOriginalSize(headCustom, part.originalSize);
               part.surfaceAppearance = extractSurfaceAppearance(headCustom);
               part.textureId = getPropAssetId(
@@ -555,8 +581,16 @@ export async function composeOutfitAvatar(
 
         if (customInst.className === "MeshPart") {
           part.className = "MeshPart";
-          part.meshId = getPropAssetId(customInst, "MeshId", "MeshContent") ?? part.meshId;
-          part.initialSize = getPropVec3(customInst, "InitialSize");
+          const fmtMeshId = getPropAssetId(customInst, "MeshId", "MeshContent") ?? part.meshId;
+          if (part.name === "Head" && headBakedMeshId && fmtMeshId && headBakedMeshId !== fmtMeshId) {
+            part.meshId = headBakedMeshId;
+            part.fallbackMeshId = fmtMeshId;
+            part.initialSize = null;
+          } else {
+            part.meshId = fmtMeshId;
+            part.fallbackMeshId = null;
+            part.initialSize = getPropVec3(customInst, "InitialSize");
+          }
           part.originalSize = readOriginalSize(customInst, part.originalSize);
           part.surfaceAppearance = extractSurfaceAppearance(customInst);
           part.textureId = getPropAssetId(customInst, "TextureID", "TextureId", "TextureContent");
@@ -745,11 +779,17 @@ export async function composeOutfitAvatar(
         characterMeshOverlayTextureIds: overlayTexIds,
       }),
       Promise.all(
-        partGeomEntries.map(async (part) => ({
-          name: part.name,
-          isCustom: part.isCustomAsset,
-          geom: part.meshId ? await fetchMeshGeometryClone(part.meshId) : null,
-        }))
+        partGeomEntries.map(async (part) => {
+          let geom = part.meshId ? await fetchMeshGeometryClone(part.meshId) : null;
+          if (!geom && part.fallbackMeshId) {
+            geom = await fetchMeshGeometryClone(part.fallbackMeshId);
+          }
+          return {
+            name: part.name,
+            isCustom: part.isCustomAsset,
+            geom,
+          };
+        })
       ),
       Promise.all(
         character.accessories.map(async (acc, idx) => ({

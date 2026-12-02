@@ -66,6 +66,7 @@ export interface VirtualBodyPart {
   slot: CompositeSlot;
   className: "MeshPart" | "Part";
   meshId: number | null;
+  fallbackMeshId?: number | null;
   cageMeshId: number | null;
   initialSize: RbxVec3 | null;
   originalSize: RbxVec3;
@@ -257,6 +258,7 @@ export class VirtualCharacterModel {
           slot: spec.slot,
           className: "Part",
           meshId: null,
+          fallbackMeshId: null,
           cageMeshId: null,
           initialSize: null,
           originalSize: { ...spec.size },
@@ -306,6 +308,7 @@ export class VirtualCharacterModel {
         slot: spec.slot,
         className: "MeshPart",
         meshId: spec.defaultMeshId,
+        fallbackMeshId: null,
         cageMeshId: spec.defaultCageId,
         initialSize: { ...spec.originalSize },
         originalSize: { ...spec.originalSize },

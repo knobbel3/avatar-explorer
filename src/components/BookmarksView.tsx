@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   ArrowRight,
   Check,
@@ -13,6 +14,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  Sparkles,
   Square,
   Star,
   StickyNote,
@@ -127,6 +129,7 @@ export function BookmarksView({
   onBulkQueue,
   onBulkRemove,
 }: BookmarksViewProps) {
+  const router = useRouter();
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const [bulkTagDraft, setBulkTagDraft] = useState("");
@@ -1060,6 +1063,15 @@ export function BookmarksView({
                         >
                           <span className="scrim-btn-label">Friends</span>
                           <ArrowRight size={13} />
+                        </button>
+
+                        <button
+                          type="button"
+                          className="scrim-btn icon-only"
+                          title="Open in Outfit Creator"
+                          onClick={() => router.push(`/outfits?importUser=${item.id}`)}
+                        >
+                          <Sparkles size={12} />
                         </button>
 
                         <button

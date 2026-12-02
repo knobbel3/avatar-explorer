@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Check,
   CheckSquare,
@@ -9,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Star,
   Tag,
   Trash2,
@@ -56,6 +58,7 @@ export function WardrobeLibraryTab({
   initialTagItemKey,
   onViewOutfitsUsingAsset,
 }: WardrobeLibraryTabProps) {
+  const router = useRouter();
   const {
     allWardrobeItems,
     allWardrobeTags,
@@ -538,6 +541,39 @@ export function WardrobeLibraryTab({
           selectedItems={selectedItems}
           allVisibleSelected={allVisibleSelected}
           onToggleSelectAllVisible={handleToggleSelectAllVisible}
+          extraActions={(() => {
+            const selectedAssetIds = selectedItems
+              .filter((i) => i.itemType === "Asset")
+              .map((i) => i.id);
+            return (
+              <>
+                <button
+                  type="button"
+                  className="chip-btn"
+                  disabled={selectedAssetIds.length === 0}
+                  title="Start a blank outfit wearing these selected items"
+                  onClick={() =>
+                    router.push(`/outfits?startAssets=${selectedAssetIds.join(",")}`)
+                  }
+                >
+                  <Sparkles size={12} />
+                  <span>Start Outfit</span>
+                </button>
+                <button
+                  type="button"
+                  className="chip-btn"
+                  disabled={selectedAssetIds.length === 0}
+                  title="Append these selected items onto your active Outfit Creator draft"
+                  onClick={() =>
+                    router.push(`/outfits?addAssets=${selectedAssetIds.join(",")}`)
+                  }
+                >
+                  <Plus size={12} />
+                  <span>Add to Draft</span>
+                </button>
+              </>
+            );
+          })()}
           onBulkAddTag={(tag) => {
             if (selectedKeyArray.length > 0) bulkAddWardrobeTag(selectedKeyArray, tag);
           }}
@@ -631,6 +667,17 @@ export function WardrobeLibraryTab({
 
                   {!selectMode && (
                     <div className="lib-card-top-right" onClick={(e) => e.stopPropagation()}>
+                      {item.itemType === "Asset" && (
+                        <button
+                          type="button"
+                          className="lib-overlay-btn"
+                          title="Try on in Outfit Creator"
+                          onClick={() => router.push(`/outfits?addAsset=${item.id}`)}
+                        >
+                          <Sparkles size={13} />
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         className={`lib-overlay-btn ${item.favorite ? "fav" : ""}`}

@@ -39,10 +39,10 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     href: "/outfits",
     title: "Outfit Creator",
     shortTitle: "Outfits",
-    subtitle: "Mix accessories, search the catalog, and customize rigs in 3D.",
+    subtitle: "Mix accessories, customize rigs and colors, and share custom 3D outfits.",
     icon: "sparkles",
     accent: "#ec4899",
-    status: "soon",
+    status: "ready",
   },
   {
     id: "export",

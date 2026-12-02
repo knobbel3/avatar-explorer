@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Bookmark,
   Box,
@@ -8,21 +9,27 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronUp,
-  Download,
   ExternalLink,
+  History,
   Image as ImageIcon,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Star,
   StickyNote,
   Tag,
   Trash2,
-  Upload,
   X,
 } from "lucide-react";
+import {
+  computeRecipeCostSummary,
+  isAnimationAsset,
+  isWearableAsset,
+} from "@/lib/outfit-utils";
 import type { CustomOutfit, OutfitAssetEntry } from "@/lib/types";
 import { BulkSelectionBar } from "@/components/BulkSelectionBar";
 import { Outfit3DViewer } from "@/components/Outfit3DViewer";
@@ -35,19 +42,6 @@ export type OutfitLibrarySort =
   | "az"
   | "cost-asc"
   | "cost-desc";
-
-const ANIMATION_TYPE_IDS = new Set([24, 48, 49, 50, 51, 52, 53, 54, 55, 56, 61, 78]);
-
-function isAnimationAsset(item: OutfitAssetEntry): boolean {
-  if (typeof item.assetTypeId === "number" && ANIMATION_TYPE_IDS.has(item.assetTypeId)) {
-    return true;
-  }
-  return /(?:Animation|Emote)$/i.test(item.assetType);
-}
-
-function isWearableAsset(item: OutfitAssetEntry): boolean {
-  return !isAnimationAsset(item);
-}
 
 function formatMetaChips(item: OutfitAssetEntry): string[] {
   const chips: string[] = [];
@@ -64,29 +58,8 @@ function formatMetaChips(item: OutfitAssetEntry): string[] {
   return chips;
 }
 
-export function computeOutfitCostSummary(outfit: CustomOutfit): {
-  totalRobux: number;
-  pricedCount: number;
-  offSaleCount: number;
-  wearableCount: number;
-} {
-  let totalRobux = 0;
-  let pricedCount = 0;
-  let offSaleCount = 0;
-  let wearableCount = 0;
-
-  for (const item of outfit.recipe.items) {
-    if (!isWearableAsset(item)) continue;
-    wearableCount += 1;
-    if (item.cached?.isOffSale) {
-      offSaleCount += 1;
-    } else if (typeof item.cached?.price === "number") {
-      totalRobux += item.cached.price;
-      pricedCount += 1;
-    }
-  }
-
-  return { totalRobux, pricedCount, offSaleCount, wearableCount };
+export function computeOutfitCostSummary(outfit: CustomOutfit) {
+  return computeRecipeCostSummary(outfit.recipe);
 }
 
 interface OutfitsLibraryTabProps {
@@ -102,6 +75,7 @@ export function OutfitsLibraryTab({
   filterAsset,
   onClearFilterAsset,
 }: OutfitsLibraryTabProps) {
+  const router = useRouter();
   const {
     authNonce,
     setAccountOpen,
@@ -111,7 +85,7 @@ export function OutfitsLibraryTab({
     wardrobeMap,
     renderingOutfitIds,
     renderOutfitThumbnail,
-    saveCustomOutfit,
+    restoreOutfitRevision,
     updateOutfitMeta,
     toggleOutfitTag,
     bulkAddOutfitTag,
@@ -121,7 +95,6 @@ export function OutfitsLibraryTab({
     refreshOutfitPrices,
     toggleWardrobeItem,
     saveItemsToWardrobe,
-    pushToast,
   } = useStudio();
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -139,8 +112,8 @@ export function OutfitsLibraryTab({
   const [inspectId, setInspectId] = useState<string | null>(initialInspectId || null);
   const [inspectMode, setInspectMode] = useState<"2d" | "3d">("2d");
   const [inspectAnimationsOpen, setInspectAnimationsOpen] = useState(false);
+  const [inspectRevisionsOpen, setInspectRevisionsOpen] = useState(false);
   const [inspectTagDraft, setInspectTagDraft] = useState("");
-  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (initialInspectId && outfitsMap.has(initialInspectId)) {
@@ -151,6 +124,7 @@ export function OutfitsLibraryTab({
   useEffect(() => {
     setInspectMode("2d");
     setInspectAnimationsOpen(false);
+    setInspectRevisionsOpen(false);
     setInspectTagDraft("");
   }, [inspectId]);
 
@@ -303,67 +277,6 @@ export function OutfitsLibraryTab({
     }
   };
 
-  const handleExportSingleOutfit = (outfit: CustomOutfit) => {
-    const exported = {
-      schema: "roblox-avatar-studio-outfit",
-      version: 1,
-      exportedAt: Date.now(),
-      outfit: { ...outfit, revisions: [] },
-    };
-    const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const safeName = outfit.name.replace(/[^a-z0-9-_]+/gi, "-").replace(/^-+|-+$/g, "") || "outfit";
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${safeName}.outfit.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    pushToast(`Exported "${outfit.name}.outfit.json"`, "success");
-  };
-
-  const handleImportOutfitFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-
-    try {
-      const raw = JSON.parse(await file.text()) as {
-        schema?: string;
-        outfit?: Partial<CustomOutfit>;
-      };
-      const candidate = raw.schema === "roblox-avatar-studio-outfit" ? raw.outfit : (raw as Partial<CustomOutfit>);
-      if (!candidate || !candidate.recipe || !Array.isArray(candidate.recipe.items)) {
-        throw new Error("Invalid .outfit.json file.");
-      }
-
-      const now = Date.now();
-      const imported: CustomOutfit = {
-        id: crypto.randomUUID(),
-        name: candidate.name || "Imported Outfit",
-        createdAt: now,
-        updatedAt: now,
-        favorite: Boolean(candidate.favorite),
-        tags: Array.isArray(candidate.tags) ? candidate.tags : [],
-        note: typeof candidate.note === "string" ? candidate.note : "",
-        thumbnailDataUrl: candidate.thumbnailDataUrl || null,
-        thumbnailMode: candidate.thumbnailMode || "roblox-render",
-        recipe: candidate.recipe,
-        revisions: [],
-      };
-
-      saveCustomOutfit(imported);
-      if (!imported.thumbnailDataUrl) {
-        void renderOutfitThumbnail(imported.id, { silent: true });
-      }
-      setInspectId(imported.id);
-      pushToast(`Imported "${imported.name}"`, "success");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to import outfit JSON", "error");
-    }
-  };
-
   const inspectedOutfit = inspectId ? outfitsMap.get(inspectId) || null : null;
   const inspectedCost = inspectedOutfit ? costMap.get(inspectedOutfit.id) : null;
   const inspectedWearables = inspectedOutfit
@@ -444,20 +357,13 @@ export function OutfitsLibraryTab({
 
           <button
             type="button"
-            className="pill-btn"
-            onClick={() => importInputRef.current?.click()}
-            title="Import a single .outfit.json file"
+            className="pill-btn primary"
+            onClick={() => router.push("/outfits?new=1")}
+            title="Open blank Outfit Creator"
           >
-            <Upload size={13} />
-            <span>Import .json</span>
+            <Plus size={13} />
+            <span>New Outfit</span>
           </button>
-          <input
-            ref={importInputRef}
-            type="file"
-            accept="application/json,.json"
-            style={{ display: "none" }}
-            onChange={handleImportOutfitFile}
-          />
 
           <button
             type="button"
@@ -680,6 +586,14 @@ export function OutfitsLibraryTab({
                     <div className="lib-card-top-right" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
+                        className="lib-overlay-btn"
+                        title="Edit in Outfit Creator"
+                        onClick={() => router.push(`/outfits?outfitId=${outfit.id}`)}
+                      >
+                        <Pencil size={12} />
+                      </button>
+                      <button
+                        type="button"
                         className={`lib-overlay-btn ${outfit.favorite ? "fav" : ""}`}
                         title={outfit.favorite ? "Unfavorite" : "Favorite"}
                         onClick={() =>
@@ -862,6 +776,19 @@ export function OutfitsLibraryTab({
                   <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                     <button
                       type="button"
+                      className="pill-btn primary"
+                      title="Open this outfit in Outfit Creator"
+                      onClick={() => {
+                        setInspectId(null);
+                        router.push(`/outfits?outfitId=${inspectedOutfit.id}`);
+                      }}
+                    >
+                      <Pencil size={12} />
+                      <span>Edit</span>
+                    </button>
+
+                    <button
+                      type="button"
                       className={`icon-btn ${inspectedOutfit.favorite ? "active" : ""}`}
                       title="Toggle favorite"
                       onClick={() =>
@@ -875,16 +802,6 @@ export function OutfitsLibraryTab({
                         color={inspectedOutfit.favorite ? "var(--bookmark)" : "currentColor"}
                         fill={inspectedOutfit.favorite ? "var(--bookmark)" : "none"}
                       />
-                    </button>
-
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      onClick={() => handleExportSingleOutfit(inspectedOutfit)}
-                      title="Download single .outfit.json file"
-                    >
-                      <Download size={13} />
-                      <span>.json</span>
                     </button>
                   </div>
                 </div>
@@ -907,6 +824,9 @@ export function OutfitsLibraryTab({
                       R$ {(inspectedCost?.totalRobux ?? 0).toLocaleString()}
                     </strong>{" "}
                     total
+                    {inspectedCost && inspectedCost.bundles.length > 0
+                      ? ` · ${inspectedCost.bundles.length} ${inspectedCost.bundles.length === 1 ? "bundle" : "bundles"}`
+                      : ""}
                     {inspectedCost && inspectedCost.offSaleCount > 0
                       ? ` · ${inspectedCost.offSaleCount} off-sale`
                       : ""}
@@ -1023,13 +943,22 @@ export function OutfitsLibraryTab({
                       const inWardrobe = wardrobeMap.has(key);
                       const c = entry.cached;
                       const metaChips = formatMetaChips(entry);
-                      const priceLabel = c?.isOffSale
-                        ? "Off-Sale"
-                        : c?.price === 0
-                          ? "Free"
-                          : c?.price != null
-                            ? `R$ ${c.price.toLocaleString()}`
-                            : null;
+                      const bundle = (c?.isOffSale || c?.price == null) ? c?.bundle : null;
+                      const priceLabel = bundle
+                        ? bundle.isOffSale
+                          ? `Bundle Off-Sale (${bundle.name})`
+                          : bundle.price === 0
+                            ? `Bundle · Free (${bundle.name})`
+                            : typeof bundle.price === "number"
+                              ? `Bundle · R$ ${bundle.price.toLocaleString()} (${bundle.name})`
+                              : `Bundle (${bundle.name})`
+                        : c?.isOffSale
+                          ? "Off-Sale"
+                          : c?.price === 0
+                            ? "Free"
+                            : c?.price != null
+                              ? `R$ ${c.price.toLocaleString()}`
+                              : null;
                       const catalogUrl = `https://www.roblox.com/catalog/${entry.assetId}`;
 
                       return (
@@ -1099,6 +1028,49 @@ export function OutfitsLibraryTab({
                     })
                   )}
                 </div>
+
+                {/* Collapsible Saved Revisions (last 5 edits) */}
+                {inspectedOutfit.revisions && inspectedOutfit.revisions.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      className="worn-accordion-btn"
+                      onClick={() => setInspectRevisionsOpen((v) => !v)}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <History size={13} />
+                        <span>Revisions ({inspectedOutfit.revisions.length})</span>
+                      </span>
+                      {inspectRevisionsOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
+
+                    {inspectRevisionsOpen && (
+                      <div className="worn-grid">
+                        {inspectedOutfit.revisions.map((rev, idx) => (
+                          <div key={`${rev.savedAt}-${idx}`} className="worn-row">
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontWeight: 500 }}>
+                                {new Date(rev.savedAt).toLocaleString()}
+                              </div>
+                              <div style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
+                                {rev.recipe.rigType} ·{" "}
+                                {rev.recipe.items.filter(isWearableAsset).length} items
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="chip-btn"
+                              onClick={() => restoreOutfitRevision(inspectedOutfit.id, idx)}
+                            >
+                              <RotateCcw size={11} />
+                              <span>Restore</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
 
                 {/* Collapsible Animations & Emotes (Lossless HumanoidDescription data) */}
                 {(inspectedAnimations.length > 0 || inspectedEmotes.length > 0) && (

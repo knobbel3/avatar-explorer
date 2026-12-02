@@ -17,6 +17,7 @@ import type {
   AuthSessionResponse,
   AvatarSpecResponse,
   AvatarUser,
+  CachedBundleInfo,
   CatalogItemSummaryResponse,
   CustomOutfit,
   FriendsPageResponse,
@@ -29,6 +30,7 @@ import type {
   UserPreferences,
   WorkspaceBranch,
 } from "@/lib/types";
+import { cloneOutfitRecipe, isWearableAsset } from "@/lib/outfit-utils";
 import {
   applyStudioBackupToDb,
   buildStudioBackupPayload,
@@ -285,6 +287,17 @@ interface StudioContextValue {
   refreshWardrobePrices: () => Promise<void>;
 
   activeOutfitDraft: OutfitDraft | null;
+  activeOutfitDraftRef: MutableRefObject<OutfitDraft | null>;
+  updateActiveOutfitDraft: (draft: OutfitDraft | null, opts?: { immediate?: boolean }) => void;
+  saveDraftAsOutfit: (params: {
+    draft: OutfitDraft;
+    mode: "save" | "save-as-new";
+    name?: string;
+    thumbnailDataUrl?: string | null;
+    thumbnailMode?: CustomOutfit["thumbnailMode"];
+  }) => CustomOutfit;
+  restoreOutfitRevision: (outfitId: string, revisionIndex: number) => CustomOutfit | null;
+  duplicateCustomOutfit: (outfitId: string) => CustomOutfit | null;
 
   // Preserved Explorer Branches & In-Memory Session across route switches
   branches: WorkspaceBranch[];
@@ -364,6 +377,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const wardrobeMapRef = useRef<Map<string, SavedWardrobeItem>>(wardrobeMap);
   wardrobeMapRef.current = wardrobeMap;
+
+  const activeOutfitDraftRef = useRef<OutfitDraft | null>(activeOutfitDraft);
+  activeOutfitDraftRef.current = activeOutfitDraft;
+  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const authSessionRef = useRef<AuthSessionResponse>(authSession);
   authSessionRef.current = authSession;
@@ -499,6 +516,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setPinnedOutfitTags(data.pinnedOutfitTags);
       pinnedWardrobeTagsRef.current = data.pinnedWardrobeTags;
       setPinnedWardrobeTags(data.pinnedWardrobeTags);
+      activeOutfitDraftRef.current = data.activeOutfitDraft;
       setActiveOutfitDraft(data.activeOutfitDraft);
 
       const seenSet = new Set(data.seenIds);
@@ -1525,6 +1543,186 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     void putOutfitsInDb([clean]);
   }, []);
 
+  const updateActiveOutfitDraft = useCallback(
+    (draft: OutfitDraft | null, opts?: { immediate?: boolean }) => {
+      activeOutfitDraftRef.current = draft;
+      setActiveOutfitDraft(draft);
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+      if (opts?.immediate || draft === null) {
+        void setStudioMeta("activeOutfitDraft", draft);
+        return;
+      }
+      draftSaveTimerRef.current = setTimeout(() => {
+        draftSaveTimerRef.current = null;
+        void setStudioMeta("activeOutfitDraft", activeOutfitDraftRef.current);
+      }, 300);
+    },
+    []
+  );
+
+  const saveDraftAsOutfit = useCallback(
+    (params: {
+      draft: OutfitDraft;
+      mode: "save" | "save-as-new";
+      name?: string;
+      thumbnailDataUrl?: string | null;
+      thumbnailMode?: CustomOutfit["thumbnailMode"];
+    }): CustomOutfit => {
+      const now = Date.now();
+      const chosenName = params.name?.trim() || params.draft.name.trim() || "Untitled Outfit";
+      const existing =
+        params.mode === "save" && params.draft.linkedOutfitId
+          ? outfitsMapRef.current.get(params.draft.linkedOutfitId) || null
+          : null;
+
+      let savedRecord: CustomOutfit;
+      if (existing) {
+        const nextRevisions = [
+          {
+            savedAt: existing.updatedAt,
+            recipe: cloneOutfitRecipe(existing.recipe),
+            thumbnailDataUrl: existing.thumbnailDataUrl,
+          },
+          ...(existing.revisions || []),
+        ].slice(0, 5);
+
+        savedRecord = {
+          ...existing,
+          name: chosenName,
+          updatedAt: now,
+          recipe: cloneOutfitRecipe(params.draft.recipe),
+          thumbnailDataUrl:
+            params.thumbnailDataUrl !== undefined
+              ? params.thumbnailDataUrl || existing.thumbnailDataUrl
+              : existing.thumbnailDataUrl,
+          thumbnailMode:
+            params.thumbnailDataUrl && params.thumbnailMode
+              ? params.thumbnailMode
+              : existing.thumbnailMode,
+          revisions: nextRevisions,
+        };
+      } else {
+        savedRecord = {
+          id: crypto.randomUUID(),
+          name: chosenName,
+          createdAt: now,
+          updatedAt: now,
+          favorite: false,
+          tags: [],
+          note: "",
+          thumbnailDataUrl: params.thumbnailDataUrl ?? null,
+          thumbnailMode: params.thumbnailMode ?? "front-auto",
+          recipe: cloneOutfitRecipe(params.draft.recipe),
+          revisions: [],
+        };
+      }
+
+      const next = new Map(outfitsMapRef.current);
+      next.set(savedRecord.id, savedRecord);
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb([savedRecord]);
+
+      updateActiveOutfitDraft(
+        {
+          name: savedRecord.name,
+          linkedOutfitId: savedRecord.id,
+          dirty: false,
+          updatedAt: now,
+          recipe: cloneOutfitRecipe(savedRecord.recipe),
+        },
+        { immediate: true }
+      );
+
+      pushToast(
+        existing ? `Saved "${savedRecord.name}"` : `Saved new outfit "${savedRecord.name}"`,
+        "success"
+      );
+      return savedRecord;
+    },
+    [pushToast, updateActiveOutfitDraft]
+  );
+
+  const restoreOutfitRevision = useCallback(
+    (outfitId: string, revisionIndex: number): CustomOutfit | null => {
+      const existing = outfitsMapRef.current.get(outfitId);
+      if (!existing) return null;
+      const rev = existing.revisions?.[revisionIndex];
+      if (!rev) return null;
+
+      const now = Date.now();
+      const nextRevisions = [
+        {
+          savedAt: existing.updatedAt,
+          recipe: cloneOutfitRecipe(existing.recipe),
+          thumbnailDataUrl: existing.thumbnailDataUrl,
+        },
+        ...(existing.revisions || []).filter((_, idx) => idx !== revisionIndex),
+      ].slice(0, 5);
+
+      const restored: CustomOutfit = {
+        ...existing,
+        updatedAt: now,
+        recipe: cloneOutfitRecipe(rev.recipe),
+        thumbnailDataUrl:
+          rev.thumbnailDataUrl !== undefined ? rev.thumbnailDataUrl : existing.thumbnailDataUrl,
+        revisions: nextRevisions,
+      };
+
+      const next = new Map(outfitsMapRef.current);
+      next.set(restored.id, restored);
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb([restored]);
+
+      if (activeOutfitDraftRef.current?.linkedOutfitId === restored.id) {
+        updateActiveOutfitDraft(
+          {
+            name: restored.name,
+            linkedOutfitId: restored.id,
+            dirty: false,
+            updatedAt: now,
+            recipe: cloneOutfitRecipe(restored.recipe),
+          },
+          { immediate: true }
+        );
+      }
+
+      pushToast(`Restored revision of "${restored.name}"`, "success");
+      return restored;
+    },
+    [pushToast, updateActiveOutfitDraft]
+  );
+
+  const duplicateCustomOutfit = useCallback(
+    (outfitId: string): CustomOutfit | null => {
+      const existing = outfitsMapRef.current.get(outfitId);
+      if (!existing) return null;
+      const now = Date.now();
+      const copy: CustomOutfit = {
+        ...existing,
+        id: crypto.randomUUID(),
+        name: `${existing.name} (Copy)`,
+        createdAt: now,
+        updatedAt: now,
+        tags: [...(existing.tags || [])],
+        recipe: cloneOutfitRecipe(existing.recipe),
+        revisions: [],
+      };
+      const next = new Map(outfitsMapRef.current);
+      next.set(copy.id, copy);
+      outfitsMapRef.current = next;
+      setOutfitsMap(next);
+      void putOutfitsInDb([copy]);
+      pushToast(`Duplicated "${existing.name}"`, "success");
+      return copy;
+    },
+    [pushToast]
+  );
+
   const renderOutfitThumbnail = useCallback(
     async (
       outfitId: string,
@@ -1946,7 +2144,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const uniqueAssetIds = new Set<number>();
       for (const o of outfits) {
         for (const item of o.recipe.items) {
-          if (item.assetId > 0) uniqueAssetIds.add(item.assetId);
+          if (item.assetId > 0 && isWearableAsset(item)) uniqueAssetIds.add(item.assetId);
         }
       }
       const allIds = [...uniqueAssetIds];
@@ -1960,7 +2158,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             isOffSale: boolean | null;
             creatorName?: string | null;
             name?: string;
+            assetType?: string;
             thumbnailUrl?: string | null;
+            bundle?: CachedBundleInfo | null;
           }
         > = {};
 
@@ -1988,8 +2188,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
             const patch = refreshedMap[`Asset:${entry.assetId}`];
             if (!patch) return entry;
             touched = true;
+            const nextBundle =
+              patch.bundle !== undefined ? patch.bundle : entry.cached?.bundle;
             return {
               ...entry,
+              ...(patch.assetType && entry.assetType === "Asset"
+                ? { assetType: patch.assetType }
+                : {}),
               cached: {
                 name: patch.name || entry.cached?.name || `Asset ${entry.assetId}`,
                 creatorName: patch.creatorName ?? entry.cached?.creatorName ?? null,
@@ -1997,6 +2202,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
                 isOffSale: patch.isOffSale,
                 thumbnailUrl: patch.thumbnailUrl || entry.cached?.thumbnailUrl || null,
                 priceCheckedAt: now,
+                ...(nextBundle !== undefined ? { bundle: nextBundle } : {}),
               },
             };
           });
@@ -2014,13 +2220,45 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           outfitsMapRef.current = next;
           setOutfitsMap(next);
           void putOutfitsInDb(changedOutfits);
+
+          const activeDraft = activeOutfitDraftRef.current;
+          const matchedUpdated =
+            activeDraft?.linkedOutfitId
+              ? changedOutfits.find((o) => o.id === activeDraft.linkedOutfitId)
+              : undefined;
+          if (activeDraft && matchedUpdated) {
+            updateActiveOutfitDraft({
+              ...activeDraft,
+              recipe: {
+                ...activeDraft.recipe,
+                items: activeDraft.recipe.items.map((entry) => {
+                  const patch = refreshedMap[`Asset:${entry.assetId}`];
+                  if (!patch) return entry;
+                  const nextBundle =
+                    patch.bundle !== undefined ? patch.bundle : entry.cached?.bundle;
+                  return {
+                    ...entry,
+                    cached: {
+                      name: patch.name || entry.cached?.name || `Asset ${entry.assetId}`,
+                      creatorName: patch.creatorName ?? entry.cached?.creatorName ?? null,
+                      price: patch.price,
+                      isOffSale: patch.isOffSale,
+                      thumbnailUrl: patch.thumbnailUrl || entry.cached?.thumbnailUrl || null,
+                      priceCheckedAt: now,
+                      ...(nextBundle !== undefined ? { bundle: nextBundle } : {}),
+                    },
+                  };
+                }),
+              },
+            });
+          }
         }
         pushToast("Refreshed outfit item prices", "success");
       } catch {
         pushToast("Failed to refresh outfit prices", "error");
       }
     },
-    [pushToast]
+    [pushToast, updateActiveOutfitDraft]
   );
 
   const allOutfitItems = useMemo(() => [...outfitsMap.values()], [outfitsMap]);
@@ -2235,6 +2473,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     deleteWardrobeTagGlobally,
     refreshWardrobePrices,
     activeOutfitDraft,
+    activeOutfitDraftRef,
+    updateActiveOutfitDraft,
+    saveDraftAsOutfit,
+    restoreOutfitRevision,
+    duplicateCustomOutfit,
     branches,
     setBranches,
     branchesRef,

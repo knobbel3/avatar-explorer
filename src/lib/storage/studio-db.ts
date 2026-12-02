@@ -77,6 +77,15 @@ export function deriveWardrobeSlotGroup(
 ): WardrobeSlotGroup {
   if (itemType === "Bundle") return "bundles";
   const compact = (assetType || "").toLowerCase().replace(/[\s_-]+/g, "");
+  if (
+    compact === "torso" ||
+    compact === "leftarm" ||
+    compact === "rightarm" ||
+    compact === "leftleg" ||
+    compact === "rightleg"
+  ) {
+    return "bundles";
+  }
   if (compact.includes("hair")) return "hair";
   if (compact === "hat" || compact.includes("hataccessory")) return "hat";
   if (

@@ -261,12 +261,9 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
     };
   }
 
-  if (
-    version === "4.00" ||
-    version === "4.01" ||
-    version === "5.00" ||
-    version === "5.01"
-  ) {
+  const majorVersion = Number.parseInt(version.split(".")[0] || "0", 10);
+
+  if (majorVersion === 4 || majorVersion === 5) {
     const headerSize = view.getUint16(cursor, true);
     // cursor + 2: u16 lodType
     const numVerts = view.getUint32(cursor + 4, true);
@@ -306,7 +303,7 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
     };
   }
 
-  if (version === "6.00" || version === "7.00") {
+  if (majorVersion >= 6) {
     const { coreMeshVer, corePayload, lodOffsets } = parseChunkedV6V7(bytes, view, version, cursor);
     if (!corePayload) {
       throw new Error(`Missing COREMESH chunk in FileMesh ${version}`);
@@ -360,6 +357,14 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
           uvAttr.setY(i, 1.0 - uvAttr.getY(i));
         }
         uvAttr.needsUpdate = true;
+      }
+
+      if (lodOffsets.length >= 2 && lodOffsets[1] > lodOffsets[0]) {
+        const idxAttr = geometry.getIndex();
+        if (idxAttr && lodOffsets[1] * 3 < idxAttr.count) {
+          const slice = idxAttr.array.slice(lodOffsets[0] * 3, lodOffsets[1] * 3);
+          geometry.setIndex(new THREE.BufferAttribute(slice, 1));
+        }
       }
 
       if (!geometry.getAttribute("normal")) {

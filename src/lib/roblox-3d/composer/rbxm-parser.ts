@@ -518,8 +518,8 @@ function readPropValues(
       return { isRefArray: false, values };
     }
     case 0x22: {
-      // Modern Roblox Content property
-      const sourceTypes = readInterleavedI32Array(r, count);
+      // Modern Roblox Content property (sourceTypes are plain interleaved u32 enum: 0=None, 1=Uri, 2=Object)
+      const sourceTypes = Array.from(uninterleaveU32(r, count));
       const uriCount = r.readU32LE();
       const uris: string[] = [];
       for (let i = 0; i < uriCount; i++) uris.push(r.readStringU32());

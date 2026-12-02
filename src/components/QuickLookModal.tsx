@@ -562,6 +562,19 @@ export function QuickLookModal({
                 <ArrowRight size={14} />
               </button>
 
+              <button
+                type="button"
+                className="pill-btn"
+                title="Load this avatar into Outfit Creator to remix or edit"
+                onClick={() => {
+                  onClose();
+                  router.push(`/outfits?importUser=${user.id}`);
+                }}
+              >
+                <Sparkles size={13} color="var(--accent-hover)" />
+                <span>Edit in Outfits</span>
+              </button>
+
               <a
                 className="icon-btn"
                 href={`https://www.roblox.com/users/${user.id}/profile`}
@@ -757,6 +770,18 @@ export function QuickLookModal({
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                           <button
                             type="button"
+                            className="icon-btn worn-action-btn"
+                            title="Try on in Outfit Creator"
+                            onClick={() => {
+                              onClose();
+                              router.push(`/outfits?addAsset=${item.id}`);
+                            }}
+                          >
+                            <Sparkles size={13} />
+                          </button>
+
+                          <button
+                            type="button"
                             className={`icon-btn worn-action-btn ${inWardrobe ? "active" : ""}`}
                             title={inWardrobe ? "Saved in Accessories (click to remove)" : "Save to Accessories"}
                             onClick={() => {
@@ -859,6 +884,19 @@ export function QuickLookModal({
                                   {outfit.isEditable ? " · Custom Outfit" : ""}
                                 </div>
                               </div>
+
+                              <button
+                                type="button"
+                                className="chip-btn"
+                                title="Open this outfit in Outfit Creator"
+                                onClick={() => {
+                                  onClose();
+                                  router.push(`/outfits?importRobloxOutfit=${outfit.id}`);
+                                }}
+                              >
+                                <Sparkles size={11} />
+                                <span>Edit</span>
+                              </button>
 
                               <button
                                 type="button"

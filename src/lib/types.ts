@@ -31,6 +31,20 @@ export interface FriendsPageResponse {
   fromCache?: boolean;
 }
 
+export interface CachedBundleInfo {
+  id: number;
+  name: string;
+  price: number | null;
+  isOffSale: boolean | null;
+}
+
+export interface CatalogBundleAssetItem {
+  id: number;
+  name: string;
+  assetType: string;
+  assetTypeId?: number;
+}
+
 export interface WornItem {
   id: number;
   name: string;
@@ -40,6 +54,7 @@ export interface WornItem {
   isOffSale: boolean | null;
   thumbnailUrl: string | null;
   catalogUrl: string;
+  bundle?: CachedBundleInfo | null;
 }
 
 export interface OutfitSummary {
@@ -191,6 +206,7 @@ export interface OutfitAssetEntry {
     isOffSale: boolean | null;
     thumbnailUrl: string | null;
     priceCheckedAt: number;
+    bundle?: CachedBundleInfo | null;
   };
 }
 
@@ -330,4 +346,25 @@ export interface CatalogItemSummaryResponse {
   isOffSale: boolean | null;
   thumbnailUrl: string | null;
   catalogUrl: string;
+  bundle?: CachedBundleInfo | null;
+  bundleItems?: CatalogBundleAssetItem[];
+}
+
+export interface CatalogSearchItem {
+  key: string; // "Asset:<id>" | "Bundle:<id>"
+  id: number;
+  itemType: "Asset" | "Bundle";
+  name: string;
+  assetType: string;
+  assetTypeId?: number;
+  creatorName: string | null;
+  price: number | null;
+  isOffSale: boolean | null;
+  thumbnailUrl: string | null;
+  catalogUrl: string;
+}
+
+export interface CatalogSearchResponse {
+  items: CatalogSearchItem[];
+  nextCursor: string | null;
 }

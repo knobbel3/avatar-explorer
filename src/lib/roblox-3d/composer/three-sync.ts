@@ -1,6 +1,11 @@
 import * as THREE from "three";
 import { patchRobloxStandardMaterial } from "../shaders";
-import type { VirtualBodyPart, VirtualCharacterModel, VirtualSurfaceAppearance } from "./character-datamodel";
+import type {
+  VirtualBodyPart,
+  VirtualCharacterModel,
+  VirtualHumanoidDescription,
+  VirtualSurfaceAppearance,
+} from "./character-datamodel";
 import {
   createBeveledR6PartGeometry,
   createClassicHeadGeometry,
@@ -178,23 +183,45 @@ export async function createSurfaceMaterial(params: {
   return mat;
 }
 
+function slotHasClassicClothing(
+  slot: CompositeSlot,
+  description: VirtualHumanoidDescription
+): boolean {
+  if (slot === "torso") {
+    return Boolean(
+      description.shirtTextureId || description.pantsTextureId || description.tshirtTextureId
+    );
+  }
+  if (slot === "leftArm" || slot === "rightArm") {
+    return Boolean(description.shirtTextureId);
+  }
+  if (slot === "leftLeg" || slot === "rightLeg") {
+    return Boolean(description.pantsTextureId);
+  }
+  return false;
+}
+
 async function buildBodyPartMaterial(params: {
   part: VirtualBodyPart;
   rigType: "R6" | "R15";
+  description: VirtualHumanoidDescription;
   compositeTextures: CompositeAvatarTextures;
   loadTexture: (assetId: number) => Promise<THREE.Texture | null>;
   trackDisposable: (res: { dispose(): void }) => void;
 }): Promise<THREE.MeshStandardMaterial> {
-  const { part, rigType, compositeTextures, loadTexture, trackDisposable } = params;
+  const { part, rigType, description, compositeTextures, loadTexture, trackDisposable } = params;
   const sa: VirtualSurfaceAppearance | null = part.surfaceAppearance;
   const hasExplicitSaMaps = Boolean(
     sa && (sa.colorMapId || sa.normalMapId || sa.roughnessMapId || sa.metalnessMapId)
   );
   const directTexId =
     sa?.colorMapId ?? part.specialMesh?.textureId ?? part.textureId ?? null;
+  const classicClothingCoversSlot =
+    rigType === "R15" && slotHasClassicClothing(part.slot, description);
 
-  // 1. Custom textured part / DynamicHead / PBR SurfaceAppearance uses its own maps over body color
-  if (directTexId || hasExplicitSaMaps) {
+  // 1. Custom textured part / DynamicHead / PBR SurfaceAppearance uses its own maps over body color,
+  // unless classic R15 Shirt/Pants/T-Shirt covers this body part slot (e.g. UGC body bundles).
+  if (!classicClothingCoversSlot && (directTexId || hasExplicitSaMaps)) {
     const { effectiveBaseHex, rbxColor } = resolveMaterialTintOptions({
       baseColorHex: part.colorHex,
       textureId: directTexId,
@@ -243,6 +270,9 @@ async function buildBodyPartMaterial(params: {
   return createSurfaceMaterial({
     baseColorHex: "#ffffff",
     overrideTexture: getSlotCompositeTexture(part.slot, compositeTextures),
+    normalMapId: sa?.normalMapId ?? null,
+    roughnessMapId: sa?.roughnessMapId ?? null,
+    metalnessMapId: sa?.metalnessMapId ?? null,
     doubleSided: part.doubleSided,
     transparency: part.transparency,
     loadTexture,
@@ -318,6 +348,7 @@ export async function syncCharacterToThree(params: {
       const mat = await buildBodyPartMaterial({
         part,
         rigType: character.rigType,
+        description: character.humanoidDescription,
         compositeTextures,
         loadTexture,
         trackDisposable,
@@ -331,25 +362,41 @@ export async function syncCharacterToThree(params: {
         if (part.characterMesh) {
           // Custom R6 CharacterMesh geometries are already authored in final world scale
         } else if (part.specialMesh && part.specialMesh.meshId) {
-          const totalScale: RbxVec3 = {
-            x: part.specialMesh.scale.x * part.appliedScale.x,
-            y: part.specialMesh.scale.y * part.appliedScale.y,
-            z: part.specialMesh.scale.z * part.appliedScale.z,
-          };
-          geom.scale(totalScale.x, totalScale.y, totalScale.z);
-          if (
-            part.specialMesh.offset.x !== 0 ||
-            part.specialMesh.offset.y !== 0 ||
-            part.specialMesh.offset.z !== 0
-          ) {
-            geom.translate(
-              part.specialMesh.offset.x * part.appliedScale.x,
-              part.specialMesh.offset.y * part.appliedScale.y,
-              part.specialMesh.offset.z * part.appliedScale.z
-            );
-          }
+          const smScale = part.specialMesh.scale;
           geom.computeBoundingBox();
-          geom.computeBoundingSphere();
+          const bb = geom.boundingBox;
+          const rawMaxDim = bb
+            ? Math.max(bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z)
+            : 0;
+          const targetMaxDim = Math.max(part.size.x, part.size.y, part.size.z);
+          const isUnitScale =
+            Math.abs(smScale.x - 1) < 0.01 &&
+            Math.abs(smScale.y - 1) < 0.01 &&
+            Math.abs(smScale.z - 1) < 0.01;
+
+          if (part.slot === "head" && isUnitScale && rawMaxDim > targetMaxDim * 1.5) {
+            scaleGeometryToTarget(geom, part.size, null);
+          } else {
+            const totalScale: RbxVec3 = {
+              x: smScale.x * part.appliedScale.x,
+              y: smScale.y * part.appliedScale.y,
+              z: smScale.z * part.appliedScale.z,
+            };
+            geom.scale(totalScale.x, totalScale.y, totalScale.z);
+            if (
+              part.specialMesh.offset.x !== 0 ||
+              part.specialMesh.offset.y !== 0 ||
+              part.specialMesh.offset.z !== 0
+            ) {
+              geom.translate(
+                part.specialMesh.offset.x * part.appliedScale.x,
+                part.specialMesh.offset.y * part.appliedScale.y,
+                part.specialMesh.offset.z * part.appliedScale.z
+              );
+            }
+            geom.computeBoundingBox();
+            geom.computeBoundingSphere();
+          }
         } else {
           scaleGeometryToTarget(geom, part.size, part.initialSize);
         }
