@@ -1,17 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Bookmark,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Eye,
   EyeOff,
+  Info,
+  RefreshCw,
   RotateCcw,
   Shirt,
   SlidersHorizontal,
   Trash2,
-  User,
   X,
 } from "lucide-react";
 import { useStudio } from "@/components/StudioProvider";
@@ -59,8 +61,14 @@ const SCALE_SLIDERS: Array<{
 ];
 
 interface OutfitInspectorPaneProps {
+  mode: InspectorPaneTab;
   recipe: OutfitRecipe;
   hiddenAssetIds: ReadonlySet<number>;
+  selectedAssetId?: number | null;
+  refreshingPrices?: boolean;
+  onSelectAsset?: (assetId: number | null) => void;
+  onInspectItem?: (target: { id: number; itemType: "Asset" | "Bundle" }) => void;
+  onRefreshPrices?: () => void;
   onToggleHideAsset: (assetId: number) => void;
   onRemoveAsset: (assetId: number) => void;
   onClearWearables: () => void;
@@ -71,8 +79,14 @@ interface OutfitInspectorPaneProps {
 }
 
 export function OutfitInspectorPane({
+  mode,
   recipe,
   hiddenAssetIds,
+  selectedAssetId = null,
+  refreshingPrices = false,
+  onSelectAsset,
+  onInspectItem,
+  onRefreshPrices,
   onToggleHideAsset,
   onRemoveAsset,
   onClearWearables,
@@ -83,11 +97,16 @@ export function OutfitInspectorPane({
 }: OutfitInspectorPaneProps) {
   const { wardrobeMap, toggleWardrobeItem } = useStudio();
 
-  const [tab, setTab] = useState<InspectorPaneTab>("wearing");
-  const [expandedOffsetId, setExpandedOffsetId] = useState<number | null>(null);
+  const [expandedOffsetId, setExpandedOffsetId] = useState<number | null>(selectedAssetId);
   const [animationsOpen, setAnimationsOpen] = useState(false);
   const [colorTarget, setColorTarget] = useState<BodyColorTarget>("all");
   const [hexDraft, setHexDraft] = useState("");
+
+  useEffect(() => {
+    if (selectedAssetId !== null) {
+      setExpandedOffsetId(selectedAssetId);
+    }
+  }, [selectedAssetId]);
 
   const wearables = recipe.items.filter(isWearableAsset);
   const animations = recipe.items.filter(isAnimationAsset);
@@ -115,32 +134,9 @@ export function OutfitInspectorPane({
   };
 
   return (
-    <aside className="oc-pane oc-pane-right" aria-label="Outfit Inspector">
-      <div className="oc-pane-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "wearing"}
-          className={`oc-pane-tab ${tab === "wearing" ? "active" : ""}`}
-          onClick={() => setTab("wearing")}
-        >
-          <Shirt size={13} />
-          <span>Wearing ({wearables.length})</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "body"}
-          className={`oc-pane-tab ${tab === "body" ? "active" : ""}`}
-          onClick={() => setTab("body")}
-        >
-          <User size={13} />
-          <span>Body ({recipe.rigType})</span>
-        </button>
-      </div>
-
-      <div className="oc-pane-body">
-        {tab === "wearing" && (
+    <div className="creator-inspector-body" aria-label={mode === "wearing" ? "Wearing & Shopping List" : "Body & Proportions"}>
+      <div className="creator-inspector-inner">
+        {mode === "wearing" && (
           <div className="oc-section-col">
             <div className="oc-wearing-summary">
               <div className="oc-cost-summary">
@@ -152,17 +148,31 @@ export function OutfitInspectorPane({
                 )}
                 {cost.offSaleCount > 0 && <span>· {cost.offSaleCount} off-sale</span>}
               </div>
-              {wearables.length > 0 && (
-                <button
-                  type="button"
-                  className="chip-btn"
-                  title="Remove all wearable accessories & clothing"
-                  onClick={onClearWearables}
-                >
-                  <Trash2 size={11} />
-                  <span>Clear</span>
-                </button>
-              )}
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {wearables.length > 0 && onRefreshPrices && (
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    disabled={refreshingPrices}
+                    title="Refresh live catalog prices & bundle metadata for worn items"
+                    onClick={onRefreshPrices}
+                  >
+                    <RefreshCw size={11} className={refreshingPrices ? "spin" : ""} />
+                    <span>Prices</span>
+                  </button>
+                )}
+                {wearables.length > 0 && (
+                  <button
+                    type="button"
+                    className="chip-btn"
+                    title="Remove all wearable accessories & clothing"
+                    onClick={onClearWearables}
+                  >
+                    <Trash2 size={11} />
+                    <span>Clear</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {cost.bundles.length > 0 && (
@@ -219,10 +229,12 @@ export function OutfitInspectorPane({
                           ? `R$ ${c.price.toLocaleString()}`
                           : null;
 
+                  const isSelected = selectedAssetId === entry.assetId;
                   return (
                     <div
                       key={entry.assetId}
-                      className={`oc-wearing-item ${hidden ? "is-hidden" : ""}`}
+                      data-asset-id={entry.assetId}
+                      className={`oc-wearing-item ${hidden ? "is-hidden" : ""} ${isSelected ? "selected" : ""}`}
                     >
                       <div className="oc-wearing-row">
                         <div className="oc-wearing-thumb">
@@ -240,12 +252,36 @@ export function OutfitInspectorPane({
                           <div className="oc-wearing-sub">
                             <span title={bundle ? `Part of bundle: ${bundle.name}` : undefined}>
                               {entry.assetType}
+                              {c?.creatorName ? ` · ${c.creatorName}` : ""}
                               {priceText ? ` · ${priceText}` : ""}
                             </span>
                           </div>
                         </div>
 
                         <div className="oc-wearing-actions">
+                          {onInspectItem && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 26, height: 26 }}
+                              title="View item details & recommendations"
+                              onClick={() => onInspectItem({ id: entry.assetId, itemType: "Asset" })}
+                            >
+                              <Info size={12} />
+                            </button>
+                          )}
+
+                          <a
+                            className="icon-btn"
+                            style={{ width: 26, height: 26 }}
+                            href={`https://www.roblox.com/catalog/${entry.assetId}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Open on Roblox Catalog"
+                          >
+                            <ExternalLink size={12} />
+                          </a>
+
                           <button
                             type="button"
                             className={`icon-btn ${hidden ? "active" : ""}`}
@@ -261,9 +297,11 @@ export function OutfitInspectorPane({
                             className={`icon-btn ${expanded || hasCustomTransform ? "active" : ""}`}
                             style={{ width: 26, height: 26, position: "relative" }}
                             title="Adjust Position / Rotation / Scale"
-                            onClick={() =>
-                              setExpandedOffsetId(expanded ? null : entry.assetId)
-                            }
+                            onClick={() => {
+                              const nextId = expanded ? null : entry.assetId;
+                              setExpandedOffsetId(nextId);
+                              onSelectAsset?.(nextId);
+                            }}
                           >
                             <SlidersHorizontal size={12} />
                             {hasCustomTransform && (
@@ -446,7 +484,7 @@ export function OutfitInspectorPane({
           </div>
         )}
 
-        {tab === "body" && (
+        {mode === "body" && (
           <div className="oc-section-col">
             {/* Rig Type */}
             <div className="oc-body-block">
@@ -590,6 +628,6 @@ export function OutfitInspectorPane({
           </div>
         )}
       </div>
-    </aside>
+    </div>
   );
 }

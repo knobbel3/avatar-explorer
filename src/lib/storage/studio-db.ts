@@ -2,6 +2,8 @@ import type {
   CompactWorkspaceState,
   CustomOutfit,
   OutfitDraft,
+  OutfitDraftHistory,
+  OutfitDraftSnapshot,
   SavedAvatar,
   SavedWardrobeItem,
   StudioBackupPayload,
@@ -39,7 +41,8 @@ export type StudioMetaKey =
   | "pinnedWardrobeTags"
   | "seenIds"
   | "workspaceBranches"
-  | "activeOutfitDraft";
+  | "activeOutfitDraft"
+  | "activeOutfitHistory";
 
 interface MetaRecord {
   key: StudioMetaKey;
@@ -57,6 +60,7 @@ export interface HydratedStudioStorage {
   seenIds: number[];
   workspaceBranches: CompactWorkspaceState | null;
   activeOutfitDraft: OutfitDraft | null;
+  activeOutfitHistory: OutfitDraftHistory | null;
 }
 
 export function sanitizeTagList(raw: unknown): string[] {
@@ -257,6 +261,22 @@ function readLegacyLocalStorage(): {
   return { prefs, bookmarks, pinnedTags, seenIds, workspaceBranches };
 }
 
+function sanitizeDraftHistory(raw: unknown): OutfitDraftHistory | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as { past?: unknown; future?: unknown };
+  const isSnap = (s: unknown): s is OutfitDraftSnapshot =>
+    Boolean(
+      s &&
+        typeof s === "object" &&
+        typeof (s as OutfitDraftSnapshot).name === "string" &&
+        (s as OutfitDraftSnapshot).recipe &&
+        Array.isArray((s as OutfitDraftSnapshot).recipe.items)
+    );
+  const past = Array.isArray(obj.past) ? obj.past.filter(isSnap).slice(-25) : [];
+  const future = Array.isArray(obj.future) ? obj.future.filter(isSnap).slice(0, 25) : [];
+  return { past, future };
+}
+
 export async function hydrateStudioStorage(): Promise<HydratedStudioStorage> {
   const legacy = readLegacyLocalStorage();
   const db = await openStudioDb();
@@ -269,6 +289,7 @@ export async function hydrateStudioStorage(): Promise<HydratedStudioStorage> {
       pinnedOutfitTags: [],
       pinnedWardrobeTags: [],
       activeOutfitDraft: null,
+      activeOutfitHistory: null,
     };
   }
 
@@ -319,6 +340,7 @@ export async function hydrateStudioStorage(): Promise<HydratedStudioStorage> {
         seenIds: legacy.seenIds,
         workspaceBranches: legacy.workspaceBranches,
         activeOutfitDraft: null,
+        activeOutfitHistory: null,
       };
     }
 
@@ -346,6 +368,7 @@ export async function hydrateStudioStorage(): Promise<HydratedStudioStorage> {
         : null;
 
     const activeOutfitDraft = (metaMap.get("activeOutfitDraft") as OutfitDraft | null) ?? null;
+    const activeOutfitHistory = sanitizeDraftHistory(metaMap.get("activeOutfitHistory"));
 
     return {
       prefs,
@@ -358,6 +381,7 @@ export async function hydrateStudioStorage(): Promise<HydratedStudioStorage> {
       seenIds,
       workspaceBranches,
       activeOutfitDraft,
+      activeOutfitHistory,
     };
   } catch {
     return {
@@ -367,6 +391,7 @@ export async function hydrateStudioStorage(): Promise<HydratedStudioStorage> {
       pinnedOutfitTags: [],
       pinnedWardrobeTags: [],
       activeOutfitDraft: null,
+      activeOutfitHistory: null,
     };
   }
 }

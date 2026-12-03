@@ -6,7 +6,9 @@ import {
   Check,
   CheckSquare,
   ExternalLink,
+  Eye,
   Loader2,
+  Package,
   Plus,
   RefreshCw,
   Search,
@@ -50,13 +52,25 @@ const SLOT_SHORT_LABELS: Record<WardrobeSlotGroup, string> = {
 interface WardrobeLibraryTabProps {
   cardSize: number;
   initialTagItemKey?: string | null;
+  equippedAssetIds?: ReadonlySet<number>;
   onViewOutfitsUsingAsset: (assetId: number, name: string) => void;
+  onTryAsset?: (item: SavedWardrobeItem) => void;
+  onInspectItem?: (target: { id: number; itemType: "Asset" | "Bundle"; initialData?: Partial<SavedWardrobeItem> }) => void;
+  onMoreFromCreator?: (creatorName: string) => void;
+  onAddSelectedToDraft?: (items: SavedWardrobeItem[]) => void;
+  onStartOutfitFromSelected?: (items: SavedWardrobeItem[]) => void;
 }
 
 export function WardrobeLibraryTab({
   cardSize,
   initialTagItemKey,
+  equippedAssetIds,
   onViewOutfitsUsingAsset,
+  onTryAsset,
+  onInspectItem,
+  onMoreFromCreator,
+  onAddSelectedToDraft,
+  onStartOutfitFromSelected,
 }: WardrobeLibraryTabProps) {
   const router = useRouter();
   const {
@@ -551,10 +565,17 @@ export function WardrobeLibraryTab({
                   type="button"
                   className="chip-btn"
                   disabled={selectedAssetIds.length === 0}
-                  title="Start a blank outfit wearing these selected items"
-                  onClick={() =>
-                    router.push(`/outfits?startAssets=${selectedAssetIds.join(",")}`)
-                  }
+                  title="Start a blank outfit wearing these selected items (Undoable)"
+                  onClick={() => {
+                    const assetItems = selectedItems.filter((i) => i.itemType === "Asset");
+                    if (onStartOutfitFromSelected) {
+                      onStartOutfitFromSelected(assetItems);
+                      setSelectMode(false);
+                      setSelectedKeys(new Set());
+                    } else {
+                      router.push(`/creator?startAssets=${selectedAssetIds.join(",")}`);
+                    }
+                  }}
                 >
                   <Sparkles size={12} />
                   <span>Start Outfit</span>
@@ -563,10 +584,17 @@ export function WardrobeLibraryTab({
                   type="button"
                   className="chip-btn"
                   disabled={selectedAssetIds.length === 0}
-                  title="Append these selected items onto your active Outfit Creator draft"
-                  onClick={() =>
-                    router.push(`/outfits?addAssets=${selectedAssetIds.join(",")}`)
-                  }
+                  title="Equip these selected items onto your active draft"
+                  onClick={() => {
+                    const assetItems = selectedItems.filter((i) => i.itemType === "Asset");
+                    if (onAddSelectedToDraft) {
+                      onAddSelectedToDraft(assetItems);
+                      setSelectMode(false);
+                      setSelectedKeys(new Set());
+                    } else {
+                      router.push(`/creator?addAssets=${selectedAssetIds.join(",")}`);
+                    }
+                  }}
                 >
                   <Plus size={12} />
                   <span>Add to Draft</span>
@@ -612,6 +640,7 @@ export function WardrobeLibraryTab({
         >
           {filteredItems.map((item) => {
             const selected = selectedKeys.has(item.key);
+            const isWearing = item.itemType === "Asset" && Boolean(equippedAssetIds?.has(item.id));
             const usedCount =
               item.itemType === "Asset" ? outfitUsageCounts.get(item.id) || 0 : 0;
             const priceBadge = formatPriceBadge(item);
@@ -620,9 +649,17 @@ export function WardrobeLibraryTab({
             return (
               <article
                 key={item.key}
-                className={`lib-card ${selected ? "selected" : ""}`}
+                className={`lib-card ${selected ? "selected" : ""} ${isWearing ? "wearing" : ""}`}
                 onClick={() => {
-                  if (selectMode) toggleSelect(item.key);
+                  if (selectMode) {
+                    toggleSelect(item.key);
+                  } else if (onInspectItem) {
+                    onInspectItem({
+                      id: item.id,
+                      itemType: item.itemType,
+                      initialData: item,
+                    });
+                  }
                 }}
               >
                 <div className="lib-card-stage">
@@ -649,6 +686,11 @@ export function WardrobeLibraryTab({
                       <span className="lib-mini-badge">
                         {SLOT_SHORT_LABELS[item.slotGroup]}
                       </span>
+                      {isWearing && (
+                        <span className="oc-acc-wearing-badge" style={{ position: "static" }} title="Currently worn">
+                          <Check size={11} />
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -667,15 +709,52 @@ export function WardrobeLibraryTab({
 
                   {!selectMode && (
                     <div className="lib-card-top-right" onClick={(e) => e.stopPropagation()}>
-                      {item.itemType === "Asset" && (
+                      {onInspectItem && (
                         <button
                           type="button"
                           className="lib-overlay-btn"
-                          title="Try on in Outfit Creator"
-                          onClick={() => router.push(`/outfits?addAsset=${item.id}`)}
+                          title="View item details, 3D preview & recommendations"
+                          onClick={() =>
+                            onInspectItem({
+                              id: item.id,
+                              itemType: item.itemType,
+                              initialData: item,
+                            })
+                          }
                         >
-                          <Sparkles size={13} />
+                          <Eye size={13} />
                         </button>
+                      )}
+
+                      {item.itemType === "Asset" ? (
+                        <button
+                          type="button"
+                          className={`lib-overlay-btn ${isWearing ? "active" : ""}`}
+                          title={isWearing ? "Remove from active outfit" : "Try on active avatar"}
+                          onClick={() => {
+                            if (onTryAsset) onTryAsset(item);
+                            else router.push(`/creator?addAsset=${item.id}`);
+                          }}
+                        >
+                          {isWearing ? <Check size={13} /> : <Sparkles size={13} />}
+                        </button>
+                      ) : (
+                        onInspectItem && (
+                          <button
+                            type="button"
+                            className="lib-overlay-btn"
+                            title="Inspect bundle pieces"
+                            onClick={() =>
+                              onInspectItem({
+                                id: item.id,
+                                itemType: "Bundle",
+                                initialData: item,
+                              })
+                            }
+                          >
+                            <Package size={13} />
+                          </button>
+                        )
                       )}
 
                       <button
@@ -742,10 +821,15 @@ export function WardrobeLibraryTab({
                         <button
                           type="button"
                           className="lib-creator-link"
-                          title={`Filter Wardrobe by creator "${item.creatorName}"`}
+                          title={
+                            onMoreFromCreator
+                              ? `Browse catalog items by "${item.creatorName}"`
+                              : `Filter Saved Items by creator "${item.creatorName}"`
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
-                            setSearchQuery(item.creatorName!);
+                            if (onMoreFromCreator) onMoreFromCreator(item.creatorName!);
+                            else setSearchQuery(item.creatorName!);
                           }}
                         >
                           {item.creatorName}

@@ -10,10 +10,10 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Eye,
   History,
   Image as ImageIcon,
   Loader2,
-  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -66,14 +66,26 @@ interface OutfitsLibraryTabProps {
   cardSize: number;
   initialInspectId?: string | null;
   filterAsset?: { id: number; name: string } | null;
+  activeLinkedOutfitId?: string | null;
+  equippedAssetIds?: ReadonlySet<number>;
   onClearFilterAsset?: () => void;
+  onLoadOutfit?: (outfit: CustomOutfit) => void;
+  onNewOutfit?: () => void;
+  onTryAsset?: (entry: OutfitAssetEntry) => void;
+  onInspectItem?: (target: { id: number; itemType: "Asset" | "Bundle"; initialData?: { name?: string; assetType?: string; thumbnailUrl?: string | null; price?: number | null; isOffSale?: boolean | null; creatorName?: string | null } }) => void;
 }
 
 export function OutfitsLibraryTab({
   cardSize,
   initialInspectId,
   filterAsset,
+  activeLinkedOutfitId = null,
+  equippedAssetIds,
   onClearFilterAsset,
+  onLoadOutfit,
+  onNewOutfit,
+  onTryAsset,
+  onInspectItem,
 }: OutfitsLibraryTabProps) {
   const router = useRouter();
   const {
@@ -358,8 +370,11 @@ export function OutfitsLibraryTab({
           <button
             type="button"
             className="pill-btn primary"
-            onClick={() => router.push("/outfits?new=1")}
-            title="Open blank Outfit Creator"
+            onClick={() => {
+              if (onNewOutfit) onNewOutfit();
+              else router.push("/creator?new=1");
+            }}
+            title="Start a blank outfit draft (Undoable)"
           >
             <Plus size={13} />
             <span>New Outfit</span>
@@ -507,7 +522,7 @@ export function OutfitsLibraryTab({
           <h2>No Saved Outfits Yet</h2>
           <p>
             Open any player in <strong>Avatar Explorer</strong> Quick-Look and click{" "}
-            <strong>Save Outfit</strong> to copy their avatar into your Library as a standalone
+            <strong>Save Outfit</strong> to copy their avatar into Saved Outfits as a standalone
             outfit.
           </p>
         </section>
@@ -527,10 +542,11 @@ export function OutfitsLibraryTab({
             const cost = costMap.get(outfit.id);
             const selected = selectedIds.has(outfit.id);
             const isRendering = renderingOutfitIds.has(outfit.id);
+            const isEditing = activeLinkedOutfitId === outfit.id;
             return (
               <article
                 key={outfit.id}
-                className={`lib-card ${selected ? "selected" : ""}`}
+                className={`lib-card ${selected ? "selected" : ""} ${isEditing ? "editing" : ""}`}
                 onClick={() => {
                   if (selectMode) toggleSelect(outfit.id);
                   else setInspectId(outfit.id);
@@ -579,6 +595,7 @@ export function OutfitsLibraryTab({
                   ) : (
                     <div className="lib-card-top-left">
                       <span className="lib-mini-badge">{outfit.recipe.rigType}</span>
+                      {isEditing && <span className="lib-editing-badge">Editing</span>}
                     </div>
                   )}
 
@@ -587,10 +604,21 @@ export function OutfitsLibraryTab({
                       <button
                         type="button"
                         className="lib-overlay-btn"
-                        title="Edit in Outfit Creator"
-                        onClick={() => router.push(`/outfits?outfitId=${outfit.id}`)}
+                        title="View worn items & selectively try parts"
+                        onClick={() => setInspectId(outfit.id)}
                       >
-                        <Pencil size={12} />
+                        <Eye size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="lib-overlay-btn"
+                        title="Load outfit onto stage (Undoable)"
+                        onClick={() => {
+                          if (onLoadOutfit) onLoadOutfit(outfit);
+                          else router.push(`/creator?outfitId=${outfit.id}`);
+                        }}
+                      >
+                        <Sparkles size={12} />
                       </button>
                       <button
                         type="button"
@@ -777,14 +805,15 @@ export function OutfitsLibraryTab({
                     <button
                       type="button"
                       className="pill-btn primary"
-                      title="Open this outfit in Outfit Creator"
+                      title="Load this outfit onto the stage (Undoable)"
                       onClick={() => {
                         setInspectId(null);
-                        router.push(`/outfits?outfitId=${inspectedOutfit.id}`);
+                        if (onLoadOutfit) onLoadOutfit(inspectedOutfit);
+                        else router.push(`/creator?outfitId=${inspectedOutfit.id}`);
                       }}
                     >
-                      <Pencil size={12} />
-                      <span>Edit</span>
+                      <Sparkles size={12} />
+                      <span>Load Outfit</span>
                     </button>
 
                     <button
@@ -960,6 +989,7 @@ export function OutfitsLibraryTab({
                               ? `R$ ${c.price.toLocaleString()}`
                               : null;
                       const catalogUrl = `https://www.roblox.com/catalog/${entry.assetId}`;
+                      const isWearing = Boolean(equippedAssetIds?.has(entry.assetId));
 
                       return (
                         <div key={entry.assetId} className="worn-row">
@@ -984,6 +1014,43 @@ export function OutfitsLibraryTab({
                           </div>
 
                           <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className={`chip-btn ${isWearing ? "active" : ""}`}
+                              title={isWearing ? "Remove from current avatar" : "Try this item onto current avatar"}
+                              onClick={() => {
+                                if (onTryAsset) onTryAsset(entry);
+                                else router.push(`/creator?addAsset=${entry.assetId}`);
+                              }}
+                            >
+                              {isWearing ? <Check size={11} /> : <Sparkles size={11} />}
+                              <span>{isWearing ? "Wearing" : "Try"}</span>
+                            </button>
+
+                            {onInspectItem && (
+                              <button
+                                type="button"
+                                className="icon-btn worn-action-btn"
+                                title="View item details, 3D preview & recommendations"
+                                onClick={() =>
+                                  onInspectItem({
+                                    id: entry.assetId,
+                                    itemType: "Asset",
+                                    initialData: {
+                                      name: c?.name,
+                                      assetType: entry.assetType,
+                                      thumbnailUrl: c?.thumbnailUrl ?? null,
+                                      price: c?.price ?? null,
+                                      isOffSale: c?.isOffSale ?? null,
+                                      creatorName: c?.creatorName ?? null,
+                                    },
+                                  })
+                                }
+                              >
+                                <Eye size={13} />
+                              </button>
+                            )}
+
                             <button
                               type="button"
                               className={`icon-btn worn-action-btn ${inWardrobe ? "active" : ""}`}

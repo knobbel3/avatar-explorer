@@ -43,6 +43,7 @@ export interface CatalogBundleAssetItem {
   name: string;
   assetType: string;
   assetTypeId?: number;
+  thumbnailUrl?: string | null;
 }
 
 export interface WornItem {
@@ -279,6 +280,17 @@ export interface OutfitDraft {
   recipe: OutfitRecipe;
 }
 
+export interface OutfitDraftSnapshot {
+  name: string;
+  linkedOutfitId: string | null;
+  recipe: OutfitRecipe;
+}
+
+export interface OutfitDraftHistory {
+  past: OutfitDraftSnapshot[];
+  future: OutfitDraftSnapshot[];
+}
+
 export type WardrobeSlotGroup =
   | "hair"
   | "hat"
@@ -341,13 +353,24 @@ export interface CatalogItemSummaryResponse {
   itemType: "Asset" | "Bundle";
   name: string;
   assetType: string;
+  assetTypeId?: number;
+  description?: string | null;
   creatorName: string | null;
+  creatorType?: "User" | "Group" | null;
+  creatorTargetId?: number | null;
+  creatorHasVerifiedBadge?: boolean;
   price: number | null;
   isOffSale: boolean | null;
+  isLimited?: boolean;
+  lowestResalePrice?: number | null;
+  favoriteCount?: number | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
   thumbnailUrl: string | null;
   catalogUrl: string;
   bundle?: CachedBundleInfo | null;
   bundleItems?: CatalogBundleAssetItem[];
+  bundleOutfitId?: number | null;
 }
 
 export interface CatalogSearchItem {
@@ -357,14 +380,49 @@ export interface CatalogSearchItem {
   name: string;
   assetType: string;
   assetTypeId?: number;
+  description?: string | null;
   creatorName: string | null;
+  creatorType?: "User" | "Group" | null;
+  creatorTargetId?: number | null;
+  creatorHasVerifiedBadge?: boolean;
   price: number | null;
   isOffSale: boolean | null;
+  isLimited?: boolean;
+  lowestResalePrice?: number | null;
+  favoriteCount?: number | null;
   thumbnailUrl: string | null;
   catalogUrl: string;
+  bundledItems?: CatalogBundleAssetItem[];
 }
 
 export interface CatalogSearchResponse {
   items: CatalogSearchItem[];
   nextCursor: string | null;
+}
+
+export interface CatalogTaxonomySubcategory {
+  id: string;
+  label: string;
+  taxonomy?: string | null;
+  assetTypeIds?: number[];
+  bundleTypeIds?: number[];
+  subcategoryId?: number | null;
+}
+
+export interface CatalogTaxonomyCategory {
+  id: string;
+  label: string;
+  taxonomy: string;
+  categoryId?: number | null;
+  assetTypeIds: number[];
+  bundleTypeIds: number[];
+  subcategories: CatalogTaxonomySubcategory[];
+}
+
+export interface CatalogTaxonomyResponse {
+  categories: CatalogTaxonomyCategory[];
+}
+
+export interface CatalogRecommendationResponse {
+  items: CatalogSearchItem[];
 }

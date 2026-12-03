@@ -4,7 +4,11 @@ import { RobloxApiError } from "./roblox";
 export function jsonErrorResponse(err: unknown): NextResponse {
   if (err instanceof RobloxApiError) {
     return NextResponse.json(
-      { error: err.message, ...(err.code ? { code: err.code } : {}) },
+      {
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+        ...(err.retryAfterSeconds ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
+      },
       { status: err.status }
     );
   }

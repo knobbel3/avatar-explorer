@@ -10,8 +10,12 @@ import type {
   CachedBundleInfo,
   CatalogBundleAssetItem,
   CatalogItemSummaryResponse,
+  CatalogRecommendationResponse,
   CatalogSearchItem,
   CatalogSearchResponse,
+  CatalogTaxonomyCategory,
+  CatalogTaxonomyResponse,
+  CatalogTaxonomySubcategory,
   FriendsMode,
   FriendsPageResponse,
   OutfitAssetEntry,
@@ -43,19 +47,27 @@ interface CacheEntry<T> {
 
 const globalForCache = globalThis as unknown as {
   __robloxCache?: Map<string, CacheEntry<unknown>>;
+  __robloxCatalogInflight?: Map<string, Promise<CatalogSearchResponse>>;
 };
 const cache = globalForCache.__robloxCache ?? new Map<string, CacheEntry<unknown>>();
 globalForCache.__robloxCache = cache;
+const catalogSearchInflight =
+  globalForCache.__robloxCatalogInflight ?? new Map<string, Promise<CatalogSearchResponse>>();
+globalForCache.__robloxCatalogInflight = catalogSearchInflight;
 
 export class RobloxApiError extends Error {
   status: number;
   code?: string;
+  retryAfterSeconds?: number;
 
-  constructor(message: string, status = 500, code?: string) {
+  constructor(message: string, status = 500, code?: string, retryAfterSeconds?: number) {
     super(message);
     this.name = "RobloxApiError";
     this.status = status;
     this.code = code;
+    if (typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds)) {
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
   }
 }
 
@@ -160,6 +172,7 @@ interface FetchResult<T> {
   ok: boolean;
   status: number;
   data: T | null;
+  headers?: Headers;
 }
 
 async function robloxFetch<T>(
@@ -205,7 +218,7 @@ async function robloxFetch<T>(
     } catch {
       data = null;
     }
-    return { ok: res.ok, status: res.status, data };
+    return { ok: res.ok, status: res.status, data, headers: res.headers };
   } finally {
     clearTimeout(timer);
   }
@@ -1377,14 +1390,103 @@ interface RobloxAvatarV2Payload {
 interface EconomyAssetDetailPayload {
   AssetId?: number;
   Name?: string;
+  Description?: string | null;
   AssetTypeId?: number;
-  Creator?: { Name?: string };
+  Created?: string | null;
+  Updated?: string | null;
+  Creator?: {
+    Id?: number;
+    Name?: string;
+    CreatorType?: "User" | "Group" | string;
+    CreatorTargetId?: number;
+    HasVerifiedBadge?: boolean;
+  };
   PriceInRobux?: number | null;
   IsForSale?: boolean;
+  IsLimited?: boolean;
+  IsLimitedUnique?: boolean;
   CollectiblesItemDetails?: {
     CollectibleLowestResalePrice?: number | null;
     IsForSale?: boolean;
   } | null;
+}
+
+export interface CatalogBatchItemEntry {
+  id: number;
+  itemType?: "Asset" | "Bundle" | string;
+  assetType?: number;
+  bundleType?: number;
+  name?: string;
+  description?: string | null;
+  creatorName?: string;
+  creatorType?: "User" | "Group" | string;
+  creatorTargetId?: number;
+  creatorHasVerifiedBadge?: boolean;
+  price?: number | null;
+  lowestPrice?: number | null;
+  lowestResalePrice?: number | null;
+  priceStatus?: string;
+  isOffSale?: boolean;
+  favoriteCount?: number | null;
+  itemRestrictions?: string[];
+  bundledItems?: Array<{
+    id?: number;
+    name?: string;
+    type?: string;
+    assetType?: number;
+  }>;
+}
+
+export async function postCatalogItemsDetailsBatch(
+  items: Array<{ id: number; itemType: "Asset" | "Bundle" }>,
+  cookie?: string
+): Promise<Map<string, CatalogBatchItemEntry>> {
+  const result = new Map<string, CatalogBatchItemEntry>();
+  if (items.length === 0) return result;
+
+  const uniqueMap = new Map<string, { id: number; itemType: "Asset" | "Bundle" }>();
+  for (const it of items) {
+    if (!Number.isInteger(it.id) || it.id <= 0) continue;
+    const t = it.itemType === "Bundle" ? "Bundle" : "Asset";
+    uniqueMap.set(`${t}:${it.id}`, { id: it.id, itemType: t });
+  }
+  const uniqueList = [...uniqueMap.values()];
+
+  for (const batch of chunkArray(uniqueList, 100)) {
+    let res = await robloxFetch<{ data?: CatalogBatchItemEntry[] }>(
+      "https://catalog.roblox.com/v1/catalog/items/details",
+      {
+        method: "POST",
+        body: { items: batch },
+        cookie,
+      }
+    );
+
+    if (res.status === 403) {
+      const csrf = res.headers?.get("x-csrf-token");
+      if (csrf) {
+        res = await robloxFetch<{ data?: CatalogBatchItemEntry[] }>(
+          "https://catalog.roblox.com/v1/catalog/items/details",
+          {
+            method: "POST",
+            body: { items: batch },
+            cookie,
+            headers: { "x-csrf-token": csrf },
+          }
+        );
+      }
+    }
+
+    if (res.ok && Array.isArray(res.data?.data)) {
+      for (const entry of res.data.data) {
+        if (typeof entry?.id !== "number") continue;
+        const kind = entry.itemType === "Bundle" ? "Bundle" : "Asset";
+        result.set(`${kind}:${entry.id}`, entry);
+      }
+    }
+  }
+
+  return result;
 }
 
 function normalizeVec3(
@@ -1432,23 +1534,26 @@ function extractAssetMeta(raw?: RobloxV2AssetPayload["meta"]): OutfitItemAdjustm
   };
 }
 
-async function fetchEconomyAssetSummary(assetId: number): Promise<{
+interface EconomyAssetSummary {
   name: string | null;
+  description: string | null;
   assetType: string | null;
   assetTypeId: number | null;
   creatorName: string | null;
+  creatorType: "User" | "Group" | null;
+  creatorTargetId: number | null;
+  creatorHasVerifiedBadge: boolean;
   price: number | null;
   isOffSale: boolean | null;
-} | null> {
-  const cacheKey = `econ-asset:${assetId}`;
-  const cached = getCached<{
-    name: string | null;
-    assetType: string | null;
-    assetTypeId: number | null;
-    creatorName: string | null;
-    price: number | null;
-    isOffSale: boolean | null;
-  }>(cacheKey);
+  isLimited: boolean;
+  lowestResalePrice: number | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+async function fetchEconomyAssetSummary(assetId: number): Promise<EconomyAssetSummary | null> {
+  const cacheKey = `econ-asset-v2:${assetId}`;
+  const cached = getCached<EconomyAssetSummary>(cacheKey);
   if (cached) return cached;
 
   const res = await robloxFetch<EconomyAssetDetailPayload>(
@@ -1461,13 +1566,32 @@ async function fetchEconomyAssetSummary(assetId: number): Promise<{
   const isForSale = Boolean(d.IsForSale || d.CollectiblesItemDetails?.IsForSale || resale != null);
   const price = d.IsForSale ? (d.PriceInRobux ?? 0) : resale;
   const assetTypeId = typeof d.AssetTypeId === "number" ? d.AssetTypeId : null;
-  const summary = {
+  const creatorType =
+    d.Creator?.CreatorType === "Group"
+      ? "Group"
+      : d.Creator?.CreatorType === "User"
+        ? "User"
+        : null;
+  const summary: EconomyAssetSummary = {
     name: d.Name || null,
+    description: d.Description ?? null,
     assetType: assetTypeId ? ASSET_TYPE_ID_NAMES[assetTypeId] || "Asset" : null,
     assetTypeId,
     creatorName: d.Creator?.Name || null,
+    creatorType,
+    creatorTargetId:
+      typeof d.Creator?.CreatorTargetId === "number"
+        ? d.Creator.CreatorTargetId
+        : typeof d.Creator?.Id === "number"
+          ? d.Creator.Id
+          : null,
+    creatorHasVerifiedBadge: Boolean(d.Creator?.HasVerifiedBadge),
     price: isForSale ? price : null,
     isOffSale: !isForSale,
+    isLimited: Boolean(d.IsLimited || d.IsLimitedUnique || resale != null),
+    lowestResalePrice: resale,
+    createdAt: d.Created || null,
+    updatedAt: d.Updated || null,
   };
   setCached(cacheKey, summary);
   return summary;
@@ -1863,37 +1987,140 @@ export async function getRobloxOutfitSpec(
 interface RobloxBundleDetailPayload {
   id?: number;
   name?: string;
+  description?: string | null;
   bundleType?: string;
-  creator?: { name?: string };
+  creator?: {
+    id?: number;
+    name?: string;
+    type?: "User" | "Group" | string;
+    hasVerifiedBadge?: boolean;
+  };
   product?: {
     isForSale?: boolean;
     priceInRobux?: number | null;
   };
   collectibleItemDetail?: {
     price?: number | null;
+    lowestResalePrice?: number | null;
+    collectibleItemType?: string;
     saleStatus?: string;
   };
   items?: Array<{
     id?: number;
     name?: string;
     type?: string;
+    assetType?: number;
   }>;
+}
+
+function mapBatchEntryToSearchItem(
+  entry: CatalogBatchItemEntry,
+  thumbUrl: string | null
+): CatalogSearchItem | null {
+  if (typeof entry.id !== "number" || !Number.isFinite(entry.id) || entry.id <= 0) {
+    return null;
+  }
+  const isBundle = entry.itemType === "Bundle";
+  if (isBundle && entry.bundleType === 2) return null;
+  if (!isBundle && isNonWearableAnimationAsset({ id: entry.assetType })) return null;
+
+  const isLimited = Boolean(
+    entry.itemRestrictions?.some((r) => /limited/i.test(r)) ||
+      (typeof entry.lowestResalePrice === "number" && entry.lowestResalePrice > 0)
+  );
+  const resolvedPriceRaw = entry.lowestPrice ?? entry.price ?? null;
+  const isOffSale =
+    entry.isOffSale === true ||
+    entry.priceStatus === "Off Sale" ||
+    (entry.priceStatus === "Free"
+      ? false
+      : resolvedPriceRaw === null && entry.priceStatus !== "Free");
+  const price = isOffSale
+    ? null
+    : entry.priceStatus === "Free"
+      ? 0
+      : resolvedPriceRaw;
+
+  const assetType = isBundle
+    ? entry.bundleType === 4
+      ? "DynamicHead"
+      : "Bundle"
+    : (typeof entry.assetType === "number" ? ASSET_TYPE_ID_NAMES[entry.assetType] : undefined) ||
+      "Accessory";
+
+  const creatorType =
+    entry.creatorType === "Group"
+      ? "Group"
+      : entry.creatorType === "User"
+        ? "User"
+        : null;
+
+  const bundledItems = Array.isArray(entry.bundledItems)
+    ? entry.bundledItems
+        .filter(
+          (bi): bi is { id: number; name?: string; type?: string; assetType?: number } =>
+            bi.type === "Asset" &&
+            typeof bi.id === "number" &&
+            bi.id > 0 &&
+            !isNonWearableAnimationAsset({ id: bi.assetType })
+        )
+        .map((bi) => ({
+          id: bi.id,
+          name: bi.name || `Asset ${bi.id}`,
+          assetType:
+            (typeof bi.assetType === "number" ? ASSET_TYPE_ID_NAMES[bi.assetType] : undefined) ||
+            "Accessory",
+          ...(typeof bi.assetType === "number" ? { assetTypeId: bi.assetType } : {}),
+        }))
+    : undefined;
+
+  return {
+    key: `${isBundle ? "Bundle" : "Asset"}:${entry.id}`,
+    id: entry.id,
+    itemType: isBundle ? "Bundle" : "Asset",
+    name: entry.name || `${isBundle ? "Bundle" : "Asset"} ${entry.id}`,
+    assetType,
+    ...(typeof entry.assetType === "number" && !isBundle ? { assetTypeId: entry.assetType } : {}),
+    description: entry.description ?? null,
+    creatorName: entry.creatorName || null,
+    creatorType,
+    creatorTargetId: typeof entry.creatorTargetId === "number" ? entry.creatorTargetId : null,
+    creatorHasVerifiedBadge: Boolean(entry.creatorHasVerifiedBadge),
+    price,
+    isOffSale,
+    isLimited,
+    lowestResalePrice:
+      typeof entry.lowestResalePrice === "number" && entry.lowestResalePrice > 0
+        ? entry.lowestResalePrice
+        : null,
+    favoriteCount: typeof entry.favoriteCount === "number" ? entry.favoriteCount : null,
+    thumbnailUrl: thumbUrl,
+    catalogUrl: isBundle
+      ? `https://www.roblox.com/bundles/${entry.id}`
+      : `https://www.roblox.com/catalog/${entry.id}`,
+    ...(bundledItems && bundledItems.length > 0 ? { bundledItems } : {}),
+  };
 }
 
 export async function getCatalogItemSummary(
   id: number,
-  itemType: "Asset" | "Bundle" = "Asset"
+  itemType: "Asset" | "Bundle" = "Asset",
+  cookie?: string
 ): Promise<CatalogItemSummaryResponse> {
-  const cacheKey = `catalog-summary:${itemType}:${id}`;
+  const cacheKey = `catalog-summary-v2:${itemType}:${id}`;
   const cached = getCached<CatalogItemSummaryResponse>(cacheKey);
   if (cached) return cached;
 
   if (itemType === "Bundle") {
-    const [bundleRes, bundleThumbs] = await Promise.all([
+    const [bundleRes, bundleThumbs, batchMap] = await Promise.all([
       robloxFetch<RobloxBundleDetailPayload>(
-        `https://catalog.roblox.com/v1/bundles/${id}/details`
+        `https://catalog.roblox.com/v1/bundles/${id}/details`,
+        { cookie }
       ),
       batchFetchBundleThumbnails([id], "420x420"),
+      postCatalogItemsDetailsBatch([{ id, itemType: "Bundle" }], cookie).catch(
+        () => new Map<string, CatalogBatchItemEntry>()
+      ),
     ]);
 
     if (!bundleRes.ok || !bundleRes.data?.id) {
@@ -1901,6 +2128,7 @@ export async function getCatalogItemSummary(
     }
 
     const b = bundleRes.data;
+    const batchEntry = batchMap.get(`Bundle:${id}`);
     const productForSale = Boolean(b.product?.isForSale);
     const collectibleForSale = b.collectibleItemDetail?.saleStatus === "OnSale";
     const isForSale = productForSale || collectibleForSale;
@@ -1917,36 +2145,76 @@ export async function getCatalogItemSummary(
       isOffSale: !isForSale,
     };
 
+    const userOutfitEntry = (b.items || []).find(
+      (it) => it.type === "UserOutfit" && typeof it.id === "number" && it.id > 0
+    );
+    const bundleOutfitId = userOutfitEntry?.id ?? null;
+
     const rawAssets = (b.items || []).filter(
-      (it): it is { id: number; name?: string; type?: string } =>
+      (it): it is { id: number; name?: string; type?: string; assetType?: number } =>
         it.type === "Asset" && typeof it.id === "number" && Number.isFinite(it.id) && it.id > 0
     );
 
-    const bundleItems: CatalogBundleAssetItem[] = [];
-    for (const chunk of chunkArray(rawAssets, 8)) {
-      const resolvedChunk = await Promise.all(
-        chunk.map(async (it) => {
-          const econ = await fetchEconomyAssetSummary(it.id).catch(() => null);
-          const assetTypeId = econ?.assetTypeId ?? undefined;
-          const assetType = econ?.assetType || "Asset";
-          if (isNonWearableAnimationAsset({ id: assetTypeId, name: assetType })) {
-            return null;
-          }
-          if (!econ?.assetType && /mood|animation/i.test(it.name || "")) {
-            return null;
-          }
-          return {
-            id: it.id,
-            name: econ?.name || it.name || `Asset ${it.id}`,
-            assetType,
-            ...(assetTypeId !== undefined ? { assetTypeId } : {}),
-          } satisfies CatalogBundleAssetItem;
-        })
-      );
-      for (const entry of resolvedChunk) {
-        if (entry) bundleItems.push(entry);
+    const resolvedParts: CatalogBundleAssetItem[] = [];
+    const needEcon = rawAssets.filter((it) => typeof it.assetType !== "number");
+    const econMap = new Map<number, EconomyAssetSummary | null>();
+    if (needEcon.length > 0) {
+      for (const chunk of chunkArray(needEcon, 8)) {
+        const resChunk = await Promise.all(
+          chunk.map(async (it) => [it.id, await fetchEconomyAssetSummary(it.id).catch(() => null)] as const)
+        );
+        for (const [eid, esum] of resChunk) econMap.set(eid, esum);
       }
     }
+
+    for (const it of rawAssets) {
+      const econ = econMap.get(it.id) || null;
+      const assetTypeId =
+        typeof it.assetType === "number" ? it.assetType : (econ?.assetTypeId ?? undefined);
+      const assetType =
+        (typeof assetTypeId === "number" ? ASSET_TYPE_ID_NAMES[assetTypeId] : undefined) ||
+        econ?.assetType ||
+        "Asset";
+      if (isNonWearableAnimationAsset({ id: assetTypeId, name: assetType })) {
+        continue;
+      }
+      if (!assetTypeId && !econ?.assetType && /mood|animation/i.test(it.name || "")) {
+        continue;
+      }
+      resolvedParts.push({
+        id: it.id,
+        name: econ?.name || it.name || `Asset ${it.id}`,
+        assetType,
+        ...(assetTypeId !== undefined ? { assetTypeId } : {}),
+      });
+    }
+
+    const partThumbs = await batchFetchAssetThumbnails(
+      resolvedParts.map((p) => p.id),
+      "150x150"
+    );
+    const bundleItems: CatalogBundleAssetItem[] = resolvedParts.map((p) => ({
+      ...p,
+      thumbnailUrl: partThumbs.get(p.id) || null,
+    }));
+
+    const lowestResale =
+      b.collectibleItemDetail?.lowestResalePrice ?? batchEntry?.lowestResalePrice ?? null;
+    const isLimited = Boolean(
+      b.collectibleItemDetail?.collectibleItemType === "Limited" ||
+        batchEntry?.itemRestrictions?.some((r) => /limited/i.test(r)) ||
+        (typeof lowestResale === "number" && lowestResale > 0)
+    );
+    const creatorType =
+      b.creator?.type === "Group"
+        ? "Group"
+        : b.creator?.type === "User"
+          ? "User"
+          : batchEntry?.creatorType === "Group"
+            ? "Group"
+            : batchEntry?.creatorType === "User"
+              ? "User"
+              : null;
 
     const result: CatalogItemSummaryResponse = {
       key: `Bundle:${id}`,
@@ -1954,39 +2222,82 @@ export async function getCatalogItemSummary(
       itemType: "Bundle",
       name: bundleName,
       assetType: b.bundleType || "Bundle",
-      creatorName: b.creator?.name || null,
+      description: b.description ?? batchEntry?.description ?? null,
+      creatorName: b.creator?.name || batchEntry?.creatorName || null,
+      creatorType,
+      creatorTargetId: b.creator?.id ?? batchEntry?.creatorTargetId ?? null,
+      creatorHasVerifiedBadge: Boolean(
+        b.creator?.hasVerifiedBadge || batchEntry?.creatorHasVerifiedBadge
+      ),
       price,
       isOffSale: !isForSale,
+      isLimited,
+      lowestResalePrice: typeof lowestResale === "number" && lowestResale > 0 ? lowestResale : null,
+      favoriteCount: typeof batchEntry?.favoriteCount === "number" ? batchEntry.favoriteCount : null,
       thumbnailUrl: bundleThumbs.get(id) || null,
       catalogUrl: `https://www.roblox.com/bundles/${id}`,
       bundle: bundleInfo,
       bundleItems,
+      bundleOutfitId,
     };
     setCached(cacheKey, result);
     return result;
   }
 
-  const [econ, thumbMap] = await Promise.all([
+  const [econ, thumbMap, batchMap] = await Promise.all([
     fetchEconomyAssetSummary(id),
     batchFetchAssetThumbnails([id], "420x420"),
+    postCatalogItemsDetailsBatch([{ id, itemType: "Asset" }], cookie).catch(
+      () => new Map<string, CatalogBatchItemEntry>()
+    ),
   ]);
 
-  if (!econ) {
+  const batchEntry = batchMap.get(`Asset:${id}`);
+  if (!econ && !batchEntry) {
     throw new RobloxApiError("Catalog asset not found on Roblox", 404);
   }
 
-  const shouldCheckBundle = econ.isOffSale === true || econ.price == null;
+  const isOffSale = econ ? econ.isOffSale : Boolean(batchEntry?.isOffSale);
+  const price = econ ? econ.price : (batchEntry?.lowestPrice ?? batchEntry?.price ?? null);
+  const shouldCheckBundle = isOffSale === true || price == null;
   const bundle = shouldCheckBundle ? await fetchAssetPrimaryBundle(id) : undefined;
+  const assetTypeId = econ?.assetTypeId ?? batchEntry?.assetType ?? undefined;
+  const assetType =
+    econ?.assetType ||
+    (typeof assetTypeId === "number" ? ASSET_TYPE_ID_NAMES[assetTypeId] : undefined) ||
+    "Asset";
 
   const result: CatalogItemSummaryResponse = {
     key: `Asset:${id}`,
     id,
     itemType: "Asset",
-    name: econ.name || `Asset ${id}`,
-    assetType: econ.assetType || "Asset",
-    creatorName: econ.creatorName,
-    price: econ.price,
-    isOffSale: econ.isOffSale,
+    name: econ?.name || batchEntry?.name || `Asset ${id}`,
+    assetType,
+    ...(typeof assetTypeId === "number" ? { assetTypeId } : {}),
+    description: econ?.description ?? batchEntry?.description ?? null,
+    creatorName: econ?.creatorName ?? batchEntry?.creatorName ?? null,
+    creatorType:
+      econ?.creatorType ??
+      (batchEntry?.creatorType === "Group"
+        ? "Group"
+        : batchEntry?.creatorType === "User"
+          ? "User"
+          : null),
+    creatorTargetId: econ?.creatorTargetId ?? batchEntry?.creatorTargetId ?? null,
+    creatorHasVerifiedBadge: Boolean(
+      econ?.creatorHasVerifiedBadge || batchEntry?.creatorHasVerifiedBadge
+    ),
+    price,
+    isOffSale,
+    isLimited: Boolean(
+      econ?.isLimited ||
+        batchEntry?.itemRestrictions?.some((r) => /limited/i.test(r)) ||
+        (typeof batchEntry?.lowestResalePrice === "number" && batchEntry.lowestResalePrice > 0)
+    ),
+    lowestResalePrice: econ?.lowestResalePrice ?? batchEntry?.lowestResalePrice ?? null,
+    favoriteCount: typeof batchEntry?.favoriteCount === "number" ? batchEntry.favoriteCount : null,
+    createdAt: econ?.createdAt ?? null,
+    updatedAt: econ?.updatedAt ?? null,
     thumbnailUrl: thumbMap.get(id) || null,
     catalogUrl: `https://www.roblox.com/catalog/${id}`,
     ...(bundle !== undefined ? { bundle } : {}),
@@ -2039,35 +2350,40 @@ export async function refreshCatalogPricesBatch(
   ];
 
   if (assetIds.length > 0) {
-    const thumbs = await batchFetchAssetThumbnails(assetIds, "420x420");
+    const [thumbs, batchMap] = await Promise.all([
+      batchFetchAssetThumbnails(assetIds, "420x420"),
+      postCatalogItemsDetailsBatch(
+        assetIds.map((id) => ({ itemType: "Asset" as const, id })),
+        cookie
+      ).catch(() => new Map<string, CatalogBatchItemEntry>()),
+    ]);
 
-    if (cookie) {
-      const catRes = await robloxFetch<{ data?: CatalogItemDetail[] }>(
-        "https://catalog.roblox.com/v1/catalog/items/details",
-        {
-          method: "POST",
-          body: { items: assetIds.map((id) => ({ itemType: "Asset", id })) },
-          cookie,
-        }
-      );
-      if (catRes.ok && catRes.data?.data) {
-        for (const item of catRes.data.data) {
-          out[`Asset:${item.id}`] = {
-            name: item.name,
-            creatorName: item.creatorName ?? null,
-            price: item.price ?? null,
-            isOffSale: item.isOffSale ?? null,
-            thumbnailUrl: thumbs.get(item.id) || null,
-          };
-        }
-      }
+    for (const id of assetIds) {
+      const item = batchMap.get(`Asset:${id}`);
+      if (!item) continue;
+      const isOffSale = item.isOffSale === true || item.priceStatus === "Off Sale";
+      const price = isOffSale
+        ? null
+        : item.priceStatus === "Free"
+          ? 0
+          : (item.lowestPrice ?? item.price ?? null);
+      out[`Asset:${id}`] = {
+        name: item.name,
+        ...(typeof item.assetType === "number" && ASSET_TYPE_ID_NAMES[item.assetType]
+          ? { assetType: ASSET_TYPE_ID_NAMES[item.assetType] }
+          : {}),
+        creatorName: item.creatorName ?? null,
+        price,
+        isOffSale,
+        thumbnailUrl: thumbs.get(id) || null,
+      };
     }
 
     const unresolved = assetIds.filter((id) => !(`Asset:${id}` in out));
     for (const batch of chunkArray(unresolved, 12)) {
       await Promise.all(
         batch.map(async (id) => {
-          cache.delete(`econ-asset:${id}`);
+          cache.delete(`econ-asset-v2:${id}`);
           const econ = await fetchEconomyAssetSummary(id);
           if (econ) {
             out[`Asset:${id}`] = {
@@ -2102,9 +2418,9 @@ export async function refreshCatalogPricesBatch(
   if (bundleIds.length > 0) {
     await Promise.all(
       bundleIds.slice(0, 20).map(async (id) => {
-        cache.delete(`catalog-summary:Bundle:${id}`);
+        cache.delete(`catalog-summary-v2:Bundle:${id}`);
         try {
-          const b = await getCatalogItemSummary(id, "Bundle");
+          const b = await getCatalogItemSummary(id, "Bundle", cookie);
           out[b.key] = {
             name: b.name,
             assetType: b.assetType,
@@ -2124,139 +2440,544 @@ export async function refreshCatalogPricesBatch(
   return out;
 }
 
-interface RobloxCatalogSearchEntry {
-  id?: number;
-  itemType?: "Asset" | "Bundle" | string;
-  assetType?: number;
-  bundleType?: number;
-  name?: string;
-  creatorName?: string;
-  price?: number | null;
-  lowestPrice?: number | null;
-  priceStatus?: string;
-  isOffSale?: boolean;
-  itemRestrictions?: string[];
+interface RobloxCatalogSearchEntry extends CatalogBatchItemEntry {
+  taxonomy?: Array<{ taxonomyId?: string; taxonomyName?: string }>;
 }
 
+const DEFAULT_ALL_TAXONOMY = "tZsUsd2BqGViQrJ9Vs3Wah";
+
 export async function searchCatalogItems(params: {
+  taxonomy?: string;
+  assetTypeIds?: number[];
+  bundleTypeIds?: number[];
   keyword?: string;
-  category?: number;
-  subcategory?: number;
+  sortType?: number;
+  sortAggregation?: number;
+  minPrice?: number;
+  maxPrice?: number;
+  salesTypeFilter?: number;
+  includeNotForSale?: boolean;
+  creatorName?: string;
+  creatorType?: "User" | "Group";
   cursor?: string;
-  limit?: 10 | 28 | 30;
+  limit?: 10 | 28 | 30 | 60;
+  cookie?: string;
 }): Promise<CatalogSearchResponse> {
-  const category = Number.isInteger(params.category) ? params.category! : 1;
-  const subcategory =
-    typeof params.subcategory === "number" && Number.isInteger(params.subcategory) && params.subcategory > 0
-      ? params.subcategory
-      : 0;
+  const taxonomy = (params.taxonomy || "").trim();
+  const assetTypeIds = (params.assetTypeIds || []).filter(
+    (n) => Number.isInteger(n) && n > 0
+  );
+  const bundleTypeIds = (params.bundleTypeIds || []).filter(
+    (n) => Number.isInteger(n) && n > 0
+  );
+  const useExplicitTypes = assetTypeIds.length > 0 || bundleTypeIds.length > 0;
   const keyword = (params.keyword || "").trim();
   const cursor = (params.cursor || "").trim();
-  const limit: 10 | 28 | 30 = params.limit === 10 || params.limit === 28 ? params.limit : 30;
+  const limit: 10 | 28 | 30 | 60 =
+    params.limit === 10 || params.limit === 28 || params.limit === 30 ? params.limit : 60;
+  const sortType =
+    typeof params.sortType === "number" && Number.isInteger(params.sortType)
+      ? params.sortType
+      : undefined;
+  const sortAggregation =
+    typeof params.sortAggregation === "number" && Number.isInteger(params.sortAggregation)
+      ? params.sortAggregation
+      : undefined;
+  const minPrice =
+    typeof params.minPrice === "number" && Number.isFinite(params.minPrice) && params.minPrice >= 0
+      ? Math.trunc(params.minPrice)
+      : undefined;
+  const maxPrice =
+    typeof params.maxPrice === "number" && Number.isFinite(params.maxPrice) && params.maxPrice >= 0
+      ? Math.trunc(params.maxPrice)
+      : undefined;
+  const salesTypeFilter = params.salesTypeFilter === 2 ? 2 : undefined;
+  const includeNotForSale = params.includeNotForSale === true;
+  const creatorName = (params.creatorName || "").trim();
+  const creatorType =
+    params.creatorType === "Group" ? "Group" : params.creatorType === "User" ? "User" : undefined;
+  const cookie = cleanRobloxCookie(params.cookie);
 
-  const cacheKey = `catalog-search:${category}:${subcategory}:${keyword.toLowerCase()}:${cursor}:${limit}`;
+  const cacheKey = [
+    "catalog-search-v2",
+    cookie ? "auth" : "anon",
+    useExplicitTypes ? `a:${assetTypeIds.join(",")}|b:${bundleTypeIds.join(",")}` : `t:${taxonomy || DEFAULT_ALL_TAXONOMY}`,
+    keyword.toLowerCase(),
+    sortType ?? "",
+    sortAggregation ?? "",
+    minPrice ?? "",
+    maxPrice ?? "",
+    salesTypeFilter ?? "",
+    includeNotForSale ? "offsale" : "",
+    creatorName.toLowerCase(),
+    creatorType ?? "",
+    cursor,
+    limit,
+  ].join(":");
+
   const cached = getCached<CatalogSearchResponse>(cacheKey);
   if (cached) return cached;
 
-  const url = new URL("https://catalog.roblox.com/v1/search/items/details");
-  url.searchParams.set("Category", String(category));
-  if (subcategory > 0) url.searchParams.set("Subcategory", String(subcategory));
-  if (keyword) url.searchParams.set("Keyword", keyword);
-  if (cursor) url.searchParams.set("Cursor", cursor);
-  url.searchParams.set("Limit", String(limit));
+  const existingInflight = catalogSearchInflight.get(cacheKey);
+  if (existingInflight) return existingInflight;
 
-  let res = await robloxFetch<{
-    data?: RobloxCatalogSearchEntry[];
-    nextPageCursor?: string | null;
-    errors?: Array<{ message?: string }>;
-  }>(url.toString());
+  const work = (async (): Promise<CatalogSearchResponse> => {
+    const url = new URL("https://catalog.roblox.com/v2/search/items/details");
 
-  if (res.status === 429) {
-    await sleep(700);
-    res = await robloxFetch<{
+    // Mutually exclusive on v2: either (AssetTypeIds/BundleTypeIds) OR Taxonomy
+    if (useExplicitTypes) {
+      for (const aid of assetTypeIds) url.searchParams.append("AssetTypeIds", String(aid));
+      for (const bid of bundleTypeIds) url.searchParams.append("BundleTypeIds", String(bid));
+    } else {
+      url.searchParams.set("Taxonomy", taxonomy || DEFAULT_ALL_TAXONOMY);
+    }
+
+    if (keyword) url.searchParams.set("Keyword", keyword);
+    if (cursor) url.searchParams.set("Cursor", cursor);
+    url.searchParams.set("limit", String(limit));
+    if (sortType !== undefined) {
+      url.searchParams.set("SortType", String(sortType));
+      if ((sortType === 1 || sortType === 2) && sortAggregation !== undefined) {
+        url.searchParams.set("SortAggregation", String(sortAggregation));
+      }
+    }
+    if (minPrice !== undefined) url.searchParams.set("MinPrice", String(minPrice));
+    if (maxPrice !== undefined) url.searchParams.set("MaxPrice", String(maxPrice));
+    if (salesTypeFilter !== undefined) url.searchParams.set("SalesTypeFilter", String(salesTypeFilter));
+    if (includeNotForSale) url.searchParams.set("IncludeNotForSale", "true");
+    if (creatorName) {
+      url.searchParams.set("CreatorName", creatorName);
+      if (creatorType) url.searchParams.set("CreatorType", creatorType);
+    }
+
+    const res = await robloxFetch<{
       data?: RobloxCatalogSearchEntry[];
       nextPageCursor?: string | null;
       errors?: Array<{ message?: string }>;
-    }>(url.toString());
-  }
+    }>(url.toString(), { cookie });
 
-  if (res.status === 429) {
-    throw new RobloxApiError("Roblox catalog rate limit reached — try again in a moment", 429);
-  }
-  if (!res.ok || !res.data) {
-    const msg =
-      res.data?.errors?.[0]?.message || `Roblox catalog search returned HTTP ${res.status}`;
-    throw new RobloxApiError(msg, res.status || 502);
-  }
-
-  const rawEntries = (res.data.data || []).filter(
-    (entry): entry is RobloxCatalogSearchEntry & { id: number } => {
-      if (typeof entry?.id !== "number" || !Number.isFinite(entry.id) || entry.id <= 0) {
-        return false;
-      }
-      if (entry.itemType === "Bundle") {
-        return entry.bundleType !== 2;
-      }
-      return !isNonWearableAnimationAsset({ id: entry.assetType });
+    if (res.status === 429) {
+      const retryRaw = res.headers?.get("retry-after") || res.headers?.get("x-ratelimit-reset");
+      const parsedRetry = retryRaw ? Number.parseInt(retryRaw, 10) : NaN;
+      const retryAfterSeconds = Number.isFinite(parsedRetry)
+        ? Math.min(Math.max(parsedRetry, 2), 60)
+        : 10;
+      throw new RobloxApiError(
+        `Roblox catalog rate limit reached — retry in ${retryAfterSeconds}s`,
+        429,
+        "RATE_LIMITED",
+        retryAfterSeconds
+      );
     }
+
+    if (!res.ok || !res.data) {
+      const msg =
+        res.data?.errors?.[0]?.message || `Roblox catalog search returned HTTP ${res.status}`;
+      throw new RobloxApiError(msg, res.status || 502);
+    }
+
+    const rawEntries = (res.data.data || []).filter(
+      (entry): entry is RobloxCatalogSearchEntry & { id: number } => {
+        if (typeof entry?.id !== "number" || !Number.isFinite(entry.id) || entry.id <= 0) {
+          return false;
+        }
+        if (entry.itemType === "Bundle") {
+          return entry.bundleType !== 2;
+        }
+        return !isNonWearableAnimationAsset({ id: entry.assetType });
+      }
+    );
+
+    const assetIds = rawEntries.filter((e) => e.itemType !== "Bundle").map((e) => e.id);
+    const bundleIds = rawEntries.filter((e) => e.itemType === "Bundle").map((e) => e.id);
+
+    const [assetThumbs, bundleThumbs] = await Promise.all([
+      batchFetchAssetThumbnails(assetIds, "150x150"),
+      batchFetchBundleThumbnails(bundleIds, "150x150"),
+    ]);
+
+    const items = rawEntries
+      .map((entry) => {
+        const isBundle = entry.itemType === "Bundle";
+        const thumbUrl = isBundle
+          ? bundleThumbs.get(entry.id) || null
+          : assetThumbs.get(entry.id) || null;
+        return mapBatchEntryToSearchItem(entry, thumbUrl);
+      })
+      .filter((item): item is CatalogSearchItem => item !== null);
+
+    const payload: CatalogSearchResponse = {
+      items,
+      nextCursor: res.data.nextPageCursor || null,
+    };
+    setCached(cacheKey, payload, CACHE_TTL_MS);
+    return payload;
+  })();
+
+  catalogSearchInflight.set(cacheKey, work);
+  try {
+    return await work;
+  } finally {
+    catalogSearchInflight.delete(cacheKey);
+  }
+}
+
+const FALLBACK_CATALOG_TAXONOMY: CatalogTaxonomyResponse = {
+  categories: [
+    {
+      id: "all",
+      label: "All",
+      taxonomy: "tZsUsd2BqGViQrJ9Vs3Wah",
+      categoryId: 1,
+      assetTypeIds: [11, 2, 12, 17, 18, 19, 8, 41, 42, 43, 44, 45, 46, 47, 64, 65, 68, 67, 66, 69, 72],
+      bundleTypeIds: [1, 3, 4],
+      subcategories: [],
+    },
+    {
+      id: "accessories",
+      label: "Accessories",
+      taxonomy: "wNYJso48d1XnhMyFWT3oX3",
+      categoryId: 11,
+      assetTypeIds: [8, 42, 43, 44, 45, 46, 47, 19],
+      bundleTypeIds: [],
+      subcategories: [
+        { id: "head-acc", label: "Head", taxonomy: "thukPQUFe5EHxRrtsgq43u", assetTypeIds: [8], subcategoryId: 54 },
+        { id: "face-acc", label: "Face", taxonomy: "b5rkQhGSfwhfTK177y6ERa", assetTypeIds: [42], subcategoryId: 21 },
+        { id: "neck-acc", label: "Neck", taxonomy: "tvckLAbtDAGwF9Y2sph2Ce", assetTypeIds: [43], subcategoryId: 22 },
+        { id: "shoulder-acc", label: "Shoulder", taxonomy: "8i1sggNTrxoN799hpRrR1S", assetTypeIds: [44], subcategoryId: 23 },
+        { id: "front-acc", label: "Front", taxonomy: "kj535RzJxHTCnXPBLo5KaE", assetTypeIds: [45], subcategoryId: 24 },
+        { id: "back-acc", label: "Back", taxonomy: "7yGywzp5JeDsNjhXWJqSw3", assetTypeIds: [46], subcategoryId: 25 },
+        { id: "waist-acc", label: "Waist", taxonomy: "6jYQPDtkVwQZcKtvVpyYAN", assetTypeIds: [47], subcategoryId: 26 },
+        { id: "gear", label: "Gear", taxonomy: "gUtxkR951g3VPgRkb5ay8u", assetTypeIds: [19], subcategoryId: 5 },
+      ],
+    },
+    {
+      id: "clothing",
+      label: "Clothing",
+      taxonomy: "5G3bZScC9Hxp2D2EUtGSNm",
+      categoryId: 3,
+      assetTypeIds: [11, 2, 12, 64, 65, 68, 67, 66, 69, 72],
+      bundleTypeIds: [3],
+      subcategories: [
+        { id: "classic-shirts", label: "Classic Shirts", taxonomy: "2a2rf9qyeTd8W5iegK2Prc", assetTypeIds: [11], subcategoryId: 56 },
+        { id: "classic-pants", label: "Classic Pants", taxonomy: "49cFNAJWuwiJJVUSADG6DR", assetTypeIds: [12], subcategoryId: 57 },
+        { id: "classic-tshirts", label: "Classic T-Shirts", taxonomy: "43H35nJKHzCQM63q3wPaJG", assetTypeIds: [2], subcategoryId: 55 },
+        { id: "shirts", label: "Shirts (3D)", taxonomy: "pJ71PxerdfEuarTNRtSZYs", assetTypeIds: [65], subcategoryId: 59 },
+        { id: "tshirts", label: "T-Shirts (3D)", taxonomy: "fLRqNzGqjX7MzcqeMro9hc", assetTypeIds: [64], subcategoryId: 58 },
+        { id: "sweaters", label: "Sweaters", taxonomy: "31M6WgEMmyq9TTfk3pUUpZ", assetTypeIds: [68], subcategoryId: 62 },
+        { id: "jackets", label: "Jackets", taxonomy: "kPZpEVNdProGcqMbj1jDKJ", assetTypeIds: [67], subcategoryId: 61 },
+        { id: "pants", label: "Pants (3D)", taxonomy: "1MvRtnnsy2FJWmkErSBxBa", assetTypeIds: [66], subcategoryId: 60 },
+        { id: "shorts", label: "Shorts", taxonomy: "etAPg889P243JyjdbZCXhw", assetTypeIds: [69], subcategoryId: 63 },
+        { id: "dresses", label: "Dresses & Skirts", taxonomy: "oSSCBSqkQPZu6HataAUAxB", assetTypeIds: [72], subcategoryId: 65 },
+        { id: "bodysuits", label: "Bodysuits", taxonomy: "u5jaNLyf2ZhvR95GS37ui5", assetTypeIds: [], subcategoryId: null },
+        { id: "shoes", label: "Shoes", taxonomy: "uLRgNoJ1awZkhpVw9WyvKo", assetTypeIds: [], bundleTypeIds: [3], subcategoryId: 64 },
+      ],
+    },
+    {
+      id: "body",
+      label: "Body",
+      taxonomy: "mwkR3QvDBVzYk4o9RAVVa2",
+      categoryId: 18,
+      assetTypeIds: [41],
+      bundleTypeIds: [4, 1],
+      subcategories: [
+        { id: "full-bodies", label: "Full Bodies", taxonomy: "kfHzJwaNYM8s2CWRqYUhRa", bundleTypeIds: [1], subcategoryId: 37 },
+        { id: "hair", label: "Hair", taxonomy: "d6a7M7r9MMrpf7z7VxW9ZS", assetTypeIds: [41], subcategoryId: 20 },
+        { id: "heads", label: "Heads", taxonomy: "s5NLP7BS9PRLKvUVca4XKg", bundleTypeIds: [4], subcategoryId: 66 },
+      ],
+    },
+    {
+      id: "makeup",
+      label: "Makeup",
+      taxonomy: "dBM565GC3YYTdi9UKvr87Z",
+      categoryId: null,
+      assetTypeIds: [],
+      bundleTypeIds: [],
+      subcategories: [
+        { id: "eyes", label: "Eyes", taxonomy: "1e7vNivWk2To6BdYJt5RGF" },
+        { id: "lips", label: "Lips", taxonomy: "c3PEmGVddwsc6bKqtuR7rC" },
+        { id: "face-makeup", label: "Face", taxonomy: "tm9VSS61JdHJGtKvbjKa4D" },
+        { id: "eyelashes", label: "Eyelashes", taxonomy: "4zqsNnG4Tp7xZThAEpv2dN" },
+        { id: "eyebrows", label: "Eyebrows", taxonomy: "1cMbsG373EMD4ncRqGhtyZ" },
+      ],
+    },
+  ],
+};
+
+interface RobloxNavMenuResponse {
+  categories?: Array<{
+    category?: string | null;
+    taxonomy?: string | null;
+    assetTypeIds?: number[];
+    bundleTypeIds?: number[];
+    categoryId?: number | null;
+    name?: string | null;
+    subcategories?: Array<{
+      subcategory?: string | null;
+      taxonomy?: string | null;
+      assetTypeIds?: number[];
+      bundleTypeIds?: number[];
+      subcategoryId?: number | null;
+      name?: string | null;
+    }>;
+  }>;
+}
+
+export async function getCatalogTaxonomy(): Promise<CatalogTaxonomyResponse> {
+  const cacheKey = "catalog-taxonomy-v1";
+  const cached = getCached<CatalogTaxonomyResponse>(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const res = await robloxFetch<RobloxNavMenuResponse>(
+      "https://catalog.roblox.com/v1/search/navigation-menu-items"
+    );
+    if (!res.ok || !Array.isArray(res.data?.categories)) {
+      return FALLBACK_CATALOG_TAXONOMY;
+    }
+
+    const categories: CatalogTaxonomyCategory[] = [];
+    for (const c of res.data.categories) {
+      const catKey = (c.category || c.name || "").trim().toLowerCase();
+      if (!c.taxonomy || catKey === "avataranimations" || catKey === "animations" || catKey === "backgrounds") {
+        continue;
+      }
+      const subs: CatalogTaxonomySubcategory[] = (c.subcategories || [])
+        .filter((s) => Boolean(s.taxonomy && s.name))
+        .map((s) => ({
+          id: (s.subcategory || s.name || s.taxonomy!).toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+          label: s.name!,
+          taxonomy: s.taxonomy!,
+          assetTypeIds: s.assetTypeIds || [],
+          bundleTypeIds: s.bundleTypeIds || [],
+          subcategoryId: s.subcategoryId ?? null,
+        }));
+
+      categories.push({
+        id: catKey,
+        label: c.name || c.category || catKey,
+        taxonomy: c.taxonomy,
+        categoryId: c.categoryId ?? null,
+        assetTypeIds: c.assetTypeIds || [],
+        bundleTypeIds: c.bundleTypeIds || [],
+        subcategories: subs,
+      });
+    }
+
+    if (categories.length > 0) {
+      const result: CatalogTaxonomyResponse = { categories };
+      setCached(cacheKey, result, 60 * 60 * 1000);
+      return result;
+    }
+  } catch {
+    // use static verified fallback
+  }
+
+  return FALLBACK_CATALOG_TAXONOMY;
+}
+
+export async function getCatalogItem3DManifest(
+  id: number,
+  itemType: "Asset" | "Bundle",
+  cookie: string,
+  bundleOutfitId?: number | null
+): Promise<Avatar3DManifestResponse> {
+  if (!cookie) {
+    throw new RobloxApiError(
+      "Connect your Roblox account for official 3D previews.",
+      401,
+      "AUTH_REQUIRED"
+    );
+  }
+
+  let targetEndpoint = "";
+  let subjectId = id;
+  if (itemType === "Bundle") {
+    let outfitId = bundleOutfitId && bundleOutfitId > 0 ? bundleOutfitId : null;
+    if (!outfitId) {
+      const summary = await getCatalogItemSummary(id, "Bundle", cookie);
+      outfitId = summary.bundleOutfitId ?? null;
+    }
+    if (!outfitId) {
+      throw new RobloxApiError("No 3D preview outfit found for this bundle.", 404);
+    }
+    subjectId = outfitId;
+    targetEndpoint = `https://thumbnails.roblox.com/v1/users/outfit-3d?outfitId=${outfitId}`;
+  } else {
+    targetEndpoint = `https://thumbnails.roblox.com/v1/assets-thumbnail-3d?assetId=${id}`;
+  }
+
+  const cacheKey = `item-3d:${itemType}:${id}:${subjectId}`;
+  const cached = getCached<Avatar3DManifestResponse>(cacheKey);
+  if (cached) return cached;
+
+  let imageUrl: string | null = null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (attempt > 0) await sleep(Math.min(500 * attempt, 1800));
+    const res = await robloxFetch<Roblox3DApiResponse>(targetEndpoint, { cookie });
+    if (!res.ok || !res.data) {
+      const msg = res.data?.errors?.[0]?.message || `3D thumbnail API returned HTTP ${res.status}`;
+      throw new RobloxApiError(msg, res.status || 502);
+    }
+    if (res.data.state === "Completed" && res.data.imageUrl) {
+      imageUrl = res.data.imageUrl;
+      break;
+    }
+    if (res.data.state !== "Pending" && res.data.state !== "InReview") {
+      throw new RobloxApiError(`3D preview unavailable (${res.data.state || "Error"})`, 404);
+    }
+  }
+
+  if (!imageUrl || !isAllowedRobloxCdnUrl(imageUrl)) {
+    throw new RobloxApiError("3D preview timed out while generating on Roblox", 504);
+  }
+
+  const manifestRes = await robloxFetch<Roblox3DManifestJson>(imageUrl);
+  if (!manifestRes.ok || !manifestRes.data?.obj) {
+    throw new RobloxApiError("Failed to load 3D item manifest", 502);
+  }
+
+  const m = manifestRes.data;
+  const objUrl = toCdnProxyUrl(m.obj!);
+
+  let mtlText: string | null = null;
+  let doubleSidedMaterials: string[] = [];
+
+  if (m.mtl && m.mtl.trim()) {
+    const mtlCdnUrl = resolveRobloxCdnHash(m.mtl);
+    if (isAllowedRobloxCdnUrl(mtlCdnUrl)) {
+      const mtlFetch = await fetch(mtlCdnUrl, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        cache: "no-store",
+      });
+      if (mtlFetch.ok) {
+        const rawMtl = await mtlFetch.text();
+        const rewritten = rewriteMtlForProxy(rawMtl);
+        mtlText = rewritten.mtlText;
+        doubleSidedMaterials = rewritten.doubleSidedMaterials;
+      }
+    }
+  }
+
+  const payload: Avatar3DManifestResponse = {
+    userId: subjectId,
+    camera: {
+      position: m.camera?.position || { x: 0, y: 2.5, z: -6 },
+      direction: m.camera?.direction || { x: 0, y: 0, z: -1 },
+      fov: m.camera?.fov ?? 70,
+    },
+    aabb: {
+      min: m.aabb?.min || { x: -2, y: 0, z: -2 },
+      max: m.aabb?.max || { x: 2, y: 5, z: 2 },
+    },
+    objUrl,
+    mtlText,
+    doubleSidedMaterials,
+  };
+
+  setCached(cacheKey, payload, 15 * 60 * 1000);
+  return payload;
+}
+
+export async function getCatalogRecommendations(
+  id: number,
+  itemType: "Asset" | "Bundle",
+  assetTypeId?: number,
+  cookie?: string
+): Promise<CatalogRecommendationResponse> {
+  const cacheKey = `catalog-recs-v1:${itemType}:${id}:${assetTypeId ?? ""}`;
+  const cached = getCached<CatalogRecommendationResponse>(cacheKey);
+  if (cached) return cached;
+
+  if (itemType === "Bundle") {
+    const res = await robloxFetch<{ data?: RobloxBundleDetailPayload[] }>(
+      `https://catalog.roblox.com/v1/bundles/${id}/recommendations`,
+      { cookie }
+    );
+    if (!res.ok || !Array.isArray(res.data?.data)) {
+      return { items: [] };
+    }
+    const rawBundles = res.data.data
+      .filter((b): b is RobloxBundleDetailPayload & { id: number } => typeof b.id === "number" && b.id > 0 && b.id !== id)
+      .slice(0, 12);
+    const thumbMap = await batchFetchBundleThumbnails(
+      rawBundles.map((b) => b.id),
+      "150x150"
+    );
+
+    const items: CatalogSearchItem[] = rawBundles.map((b) => {
+      const productForSale = Boolean(b.product?.isForSale);
+      const collectibleForSale = b.collectibleItemDetail?.saleStatus === "OnSale";
+      const isForSale = productForSale || collectibleForSale;
+      const price = productForSale
+        ? (b.product?.priceInRobux ?? 0)
+        : collectibleForSale
+          ? (b.collectibleItemDetail?.price ?? 0)
+          : null;
+      return {
+        key: `Bundle:${b.id}`,
+        id: b.id,
+        itemType: "Bundle",
+        name: b.name || `Bundle ${b.id}`,
+        assetType: b.bundleType || "Bundle",
+        description: b.description ?? null,
+        creatorName: b.creator?.name || null,
+        creatorType:
+          b.creator?.type === "Group" ? "Group" : b.creator?.type === "User" ? "User" : null,
+        creatorTargetId: b.creator?.id ?? null,
+        creatorHasVerifiedBadge: Boolean(b.creator?.hasVerifiedBadge),
+        price,
+        isOffSale: !isForSale,
+        favoriteCount: null,
+        thumbnailUrl: thumbMap.get(b.id) || null,
+        catalogUrl: `https://www.roblox.com/bundles/${b.id}`,
+      };
+    });
+
+    const payload = { items };
+    setCached(cacheKey, payload, 10 * 60 * 1000);
+    return payload;
+  }
+
+  let resolvedTypeId = assetTypeId;
+  if (!resolvedTypeId || resolvedTypeId <= 0) {
+    try {
+      const summary = await getCatalogItemSummary(id, "Asset", cookie);
+      resolvedTypeId = summary.assetTypeId;
+    } catch {
+      resolvedTypeId = 8;
+    }
+  }
+  const typeIdForRecs = resolvedTypeId && resolvedTypeId > 0 ? resolvedTypeId : 8;
+  const recRes = await robloxFetch<{ data?: number[] }>(
+    `https://catalog.roblox.com/v2/recommendations/assets?assetId=${id}&assetTypeId=${typeIdForRecs}&numItems=12`,
+    { cookie }
   );
+  if (!recRes.ok || !Array.isArray(recRes.data?.data) || recRes.data.data.length === 0) {
+    return { items: [] };
+  }
 
-  const assetIds = rawEntries
-    .filter((e) => e.itemType !== "Bundle")
-    .map((e) => e.id);
-  const bundleIds = rawEntries
-    .filter((e) => e.itemType === "Bundle")
-    .map((e) => e.id);
+  const recIds = [...new Set(recRes.data.data.filter((rid) => typeof rid === "number" && rid > 0 && rid !== id))].slice(0, 12);
+  if (recIds.length === 0) return { items: [] };
 
-  const [assetThumbs, bundleThumbs] = await Promise.all([
-    batchFetchAssetThumbnails(assetIds, "150x150"),
-    batchFetchBundleThumbnails(bundleIds, "150x150"),
+  const [batchMap, thumbMap] = await Promise.all([
+    postCatalogItemsDetailsBatch(
+      recIds.map((rid) => ({ id: rid, itemType: "Asset" as const })),
+      cookie
+    ),
+    batchFetchAssetThumbnails(recIds, "150x150"),
   ]);
 
-  const items: CatalogSearchItem[] = rawEntries.map((entry) => {
-    const isBundle = entry.itemType === "Bundle";
-    const resolvedPriceRaw = entry.lowestPrice ?? entry.price ?? null;
-    const isOffSale =
-      entry.isOffSale === true ||
-      entry.priceStatus === "Off Sale" ||
-      (entry.priceStatus === "Free" ? false : resolvedPriceRaw === null && entry.priceStatus !== "Free");
-    const price = isOffSale
-      ? null
-      : entry.priceStatus === "Free"
-        ? 0
-        : resolvedPriceRaw;
+  const items: CatalogSearchItem[] = [];
+  for (const rid of recIds) {
+    const entry = batchMap.get(`Asset:${rid}`);
+    if (!entry) continue;
+    const mapped = mapBatchEntryToSearchItem(entry, thumbMap.get(rid) || null);
+    if (mapped) items.push(mapped);
+  }
 
-    const assetType = isBundle
-      ? entry.bundleType === 4
-        ? "DynamicHead"
-        : "Bundle"
-      : (typeof entry.assetType === "number" ? ASSET_TYPE_ID_NAMES[entry.assetType] : undefined) ||
-        "Accessory";
-
-    return {
-      key: `${isBundle ? "Bundle" : "Asset"}:${entry.id}`,
-      id: entry.id,
-      itemType: isBundle ? "Bundle" : "Asset",
-      name: entry.name || `${isBundle ? "Bundle" : "Asset"} ${entry.id}`,
-      assetType,
-      ...(typeof entry.assetType === "number" && !isBundle ? { assetTypeId: entry.assetType } : {}),
-      creatorName: entry.creatorName || null,
-      price,
-      isOffSale,
-      thumbnailUrl: isBundle
-        ? bundleThumbs.get(entry.id) || null
-        : assetThumbs.get(entry.id) || null,
-      catalogUrl: isBundle
-        ? `https://www.roblox.com/bundles/${entry.id}`
-        : `https://www.roblox.com/catalog/${entry.id}`,
-    };
-  });
-
-  const payload: CatalogSearchResponse = {
-    items,
-    nextCursor: res.data.nextPageCursor || null,
-  };
-  setCached(cacheKey, payload, 3 * 60 * 1000);
+  const payload = { items };
+  setCached(cacheKey, payload, 10 * 60 * 1000);
   return payload;
 }
 

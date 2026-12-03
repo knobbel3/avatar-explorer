@@ -15,6 +15,8 @@ import {
   AlertTriangle,
   Camera,
   Loader2,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -46,8 +48,11 @@ export interface OutfitCreatorStageHandle {
 interface OutfitCreatorStageProps {
   recipe: OutfitRecipe;
   hiddenAssetIds?: ReadonlySet<number>;
+  selectedAssetId?: number | null;
+  expanded?: boolean;
   hasCustomAngleLock?: boolean;
   authNonce?: number;
+  onToggleExpand?: () => void;
   onRequireAuth?: () => void;
   onCaptureCustomAngle?: (dataUrl: string) => void;
   onClearCustomAngle?: () => void;
@@ -282,8 +287,11 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
     {
       recipe,
       hiddenAssetIds,
+      selectedAssetId: _selectedAssetId,
+      expanded = false,
       hasCustomAngleLock = false,
       authNonce = 0,
+      onToggleExpand,
       onRequireAuth,
       onCaptureCustomAngle,
       onClearCustomAngle,
@@ -669,134 +677,148 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
       <div className="oc-stage-wrap">
         <div ref={containerRef} className="oc-stage-canvas" />
 
-        {/* Top-left: Camera presets */}
-        <div className="oc-stage-top-left">
-          <div className="oc-preset-group" role="group" aria-label="Camera Presets">
-            {(
-              [
-                ["full", "Full"],
-                ["front", "Front"],
-                ["back", "Back"],
-                ["head", "Head"],
-              ] as const
-            ).map(([key, label]) => (
+        {/* Top Overlay Bar: Camera presets + Lighting / Snap / Expand */}
+        <div className="oc-stage-top-bar">
+          <div className="oc-stage-top-left">
+            <div className="oc-preset-group" role="group" aria-label="Camera Presets">
+              {(
+                [
+                  ["full", "Full"],
+                  ["front", "Front"],
+                  ["back", "Back"],
+                  ["head", "Head"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className="oc-stage-pill"
+                  onClick={() => applyFraming(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="oc-stage-top-right">
+            <button
+              type="button"
+              className={`oc-stage-pill ${lightingMode === "dynamic" ? "active" : ""}`}
+              title={`Lighting: ${lightingMode === "static" ? "Studio Static" : "Dynamic 3-Point"}`}
+              onClick={() =>
+                setLightingMode((m) => (m === "static" ? "dynamic" : "static"))
+              }
+            >
+              <Sun size={12} />
+              <span>{lightingMode === "static" ? "Static" : "Dynamic"}</span>
+            </button>
+
+            {onCaptureCustomAngle && (
               <button
-                key={key}
+                type="button"
+                className={`oc-stage-pill ${hasCustomAngleLock ? "active" : ""}`}
+                title="Use the current camera angle as the saved outfit thumbnail"
+                onClick={() => {
+                  const url = captureThumbnail("custom-angle");
+                  if (url) onCaptureCustomAngle(url);
+                }}
+              >
+                <Camera size={12} />
+                <span>{hasCustomAngleLock ? "Angle Locked" : "Snap Angle"}</span>
+              </button>
+            )}
+
+            {hasCustomAngleLock && onClearCustomAngle && (
+              <button
                 type="button"
                 className="oc-stage-pill"
-                onClick={() => applyFraming(key)}
+                title="Reset thumbnail capture back to automatic front studio view"
+                onClick={onClearCustomAngle}
               >
-                {label}
+                Auto Front
               </button>
-            ))}
+            )}
+
+            {onToggleExpand && (
+              <button
+                type="button"
+                className={`oc-stage-pill ${expanded ? "active" : ""}`}
+                title={expanded ? "Restore browse split" : "Expand 3D stage (Focus mode)"}
+                onClick={onToggleExpand}
+              >
+                {expanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+                <span>{expanded ? "Shrink" : "Expand"}</span>
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Top-right: Lighting & Thumbnail Angle Capture */}
-        <div className="oc-stage-top-right">
-          <button
-            type="button"
-            className={`oc-stage-pill ${lightingMode === "dynamic" ? "active" : ""}`}
-            title={`Lighting: ${lightingMode === "static" ? "Studio Static" : "Dynamic 3-Point"}`}
-            onClick={() =>
-              setLightingMode((m) => (m === "static" ? "dynamic" : "static"))
-            }
-          >
-            <Sun size={12} />
-            <span>{lightingMode === "static" ? "Static" : "Dynamic"}</span>
-          </button>
-
-          {onCaptureCustomAngle && (
+        {/* Bottom Overlay Bar: Turntable, Reset & Hint + Status, Warning & Engine switcher */}
+        <div className="oc-stage-bottom-bar">
+          <div className="oc-stage-bottom-left">
             <button
               type="button"
-              className={`oc-stage-pill ${hasCustomAngleLock ? "active" : ""}`}
-              title="Use the current camera angle as the saved outfit thumbnail"
-              onClick={() => {
-                const url = captureThumbnail("custom-angle");
-                if (url) onCaptureCustomAngle(url);
-              }}
+              className="stage-mini-btn"
+              title={autoRotate ? "Pause rotation" : "Resume rotation"}
+              onClick={() => setAutoRotate((v) => !v)}
             >
-              <Camera size={12} />
-              <span>{hasCustomAngleLock ? "Angle Locked" : "Snap Angle"}</span>
+              {autoRotate ? <Pause size={12} /> : <Play size={12} />}
             </button>
-          )}
-
-          {hasCustomAngleLock && onClearCustomAngle && (
             <button
               type="button"
-              className="oc-stage-pill"
-              title="Reset thumbnail capture back to automatic front studio view"
-              onClick={onClearCustomAngle}
+              className="stage-mini-btn"
+              title="Reset camera angle"
+              onClick={() => applyFraming("full")}
             >
-              Auto Front
+              <RotateCcw size={12} />
             </button>
-          )}
-        </div>
-
-        {/* Bottom-left: Turntable, Reset & Hint */}
-        <div className="oc-stage-bottom-left">
-          <button
-            type="button"
-            className="stage-mini-btn"
-            title={autoRotate ? "Pause rotation" : "Resume rotation"}
-            onClick={() => setAutoRotate((v) => !v)}
-          >
-            {autoRotate ? <Pause size={12} /> : <Play size={12} />}
-          </button>
-          <button
-            type="button"
-            className="stage-mini-btn"
-            title="Reset camera angle"
-            onClick={() => applyFraming("full")}
-          >
-            <RotateCcw size={12} />
-          </button>
-          <span className="viewer-3d-hint">
-            Drag to orbit · Scroll to zoom
-            {loadedCount > 0 ? ` · ${loadedCount} mesh${loadedCount === 1 ? "" : "es"}` : ""}
-          </span>
-        </div>
-
-        {/* Bottom-right: Updating status, clickable layered-clothing warning & engine switcher */}
-        <div className="oc-stage-bottom-right">
-          {updating && (
-            <span className="oc-stage-status">
-              <Loader2 size={12} className="spin" />
-              <span>{engine === "roblox" ? "Rendering Roblox 3D…" : "Updating…"}</span>
+            <span className="viewer-3d-hint">
+              Drag to orbit · Scroll to zoom
+              {loadedCount > 0 ? ` · ${loadedCount} mesh${loadedCount === 1 ? "" : "es"}` : ""}
             </span>
-          )}
-          {warnings.length > 0 && !updating && engine === "local" && (
-            <button
-              type="button"
-              className="oc-stage-warning clickable"
-              title={`${warnings.join("\n")}\nClick to switch to Roblox 3D`}
-              onClick={() => setEngine("roblox")}
-            >
-              <AlertTriangle size={12} />
-              <span>{warnings[0]}</span>
-            </button>
-          )}
-          <div className="oc-preset-group oc-stage-engine-toggle" role="tablist" aria-label="3D renderer engine">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={engine === "roblox"}
-              className={`oc-stage-pill ${engine === "roblox" ? "active" : ""}`}
-              title="Roblox official 3D render (supports Layered Clothing cages)"
-              onClick={() => setEngine("roblox")}
-            >
-              Roblox
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={engine === "local"}
-              className={`oc-stage-pill ${engine === "local" ? "active" : ""}`}
-              title="Instant local 3D composer"
-              onClick={() => setEngine("local")}
-            >
-              Local
-            </button>
+          </div>
+
+          <div className="oc-stage-bottom-right">
+            {updating && (
+              <span className="oc-stage-status">
+                <Loader2 size={12} className="spin" />
+                <span>{engine === "roblox" ? "Rendering Roblox 3D…" : "Updating…"}</span>
+              </span>
+            )}
+            {warnings.length > 0 && !updating && engine === "local" && (
+              <button
+                type="button"
+                className="oc-stage-warning clickable"
+                title={`${warnings.join("\n")}\nClick to switch to Roblox 3D`}
+                onClick={() => setEngine("roblox")}
+              >
+                <AlertTriangle size={12} />
+                <span>{warnings[0]}</span>
+              </button>
+            )}
+            <div className="oc-preset-group oc-stage-engine-toggle" role="tablist" aria-label="3D renderer engine">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={engine === "roblox"}
+                className={`oc-stage-pill ${engine === "roblox" ? "active" : ""}`}
+                title="Roblox official 3D render (supports Layered Clothing cages)"
+                onClick={() => setEngine("roblox")}
+              >
+                Roblox
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={engine === "local"}
+                className={`oc-stage-pill ${engine === "local" ? "active" : ""}`}
+                title="Instant local 3D composer"
+                onClick={() => setEngine("local")}
+              >
+                Local
+              </button>
+            </div>
           </div>
         </div>
 

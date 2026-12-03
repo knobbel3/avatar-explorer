@@ -1068,8 +1068,8 @@ export function BookmarksView({
                         <button
                           type="button"
                           className="scrim-btn icon-only"
-                          title="Open in Outfit Creator"
-                          onClick={() => router.push(`/outfits?importUser=${item.id}`)}
+                          title="Open in Creator"
+                          onClick={() => router.push(`/creator?importUser=${item.id}`)}
                         >
                           <Sparkles size={12} />
                         </button>

@@ -22,6 +22,7 @@ import type {
   CustomOutfit,
   FriendsPageResponse,
   OutfitDraft,
+  OutfitDraftHistory,
   OutfitRender2DResponse,
   RobloxOutfitSpecResponse,
   SavedAvatar,
@@ -289,6 +290,12 @@ interface StudioContextValue {
   activeOutfitDraft: OutfitDraft | null;
   activeOutfitDraftRef: MutableRefObject<OutfitDraft | null>;
   updateActiveOutfitDraft: (draft: OutfitDraft | null, opts?: { immediate?: boolean }) => void;
+  activeOutfitHistory: OutfitDraftHistory;
+  activeOutfitHistoryRef: MutableRefObject<OutfitDraftHistory>;
+  updateActiveOutfitHistory: (
+    next: OutfitDraftHistory,
+    opts?: { immediate?: boolean }
+  ) => void;
   saveDraftAsOutfit: (params: {
     draft: OutfitDraft;
     mode: "save" | "save-as-new";
@@ -350,6 +357,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [pinnedOutfitTags, setPinnedOutfitTags] = useState<string[]>([]);
   const [pinnedWardrobeTags, setPinnedWardrobeTags] = useState<string[]>([]);
   const [activeOutfitDraft, setActiveOutfitDraft] = useState<OutfitDraft | null>(null);
+  const [activeOutfitHistory, setActiveOutfitHistory] = useState<OutfitDraftHistory>(() => ({
+    past: [],
+    future: [],
+  }));
   const [renderingOutfitIds, setRenderingOutfitIds] = useState<Set<string>>(() => new Set());
   const renderingOutfitIdsRef = useRef<Set<string>>(new Set());
 
@@ -381,6 +392,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const activeOutfitDraftRef = useRef<OutfitDraft | null>(activeOutfitDraft);
   activeOutfitDraftRef.current = activeOutfitDraft;
   const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const activeOutfitHistoryRef = useRef<OutfitDraftHistory>(activeOutfitHistory);
+  activeOutfitHistoryRef.current = activeOutfitHistory;
+  const historySaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const authSessionRef = useRef<AuthSessionResponse>(authSession);
   authSessionRef.current = authSession;
@@ -518,6 +533,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setPinnedWardrobeTags(data.pinnedWardrobeTags);
       activeOutfitDraftRef.current = data.activeOutfitDraft;
       setActiveOutfitDraft(data.activeOutfitDraft);
+      const nextHistory: OutfitDraftHistory = data.activeOutfitHistory ?? {
+        past: [],
+        future: [],
+      };
+      activeOutfitHistoryRef.current = nextHistory;
+      setActiveOutfitHistory(nextHistory);
 
       const seenSet = new Set(data.seenIds);
       seenIdsRef.current = seenSet;
@@ -1543,6 +1564,30 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     void putOutfitsInDb([clean]);
   }, []);
 
+  const updateActiveOutfitHistory = useCallback(
+    (next: OutfitDraftHistory, opts?: { immediate?: boolean }) => {
+      const capped: OutfitDraftHistory = {
+        past: next.past.slice(-25),
+        future: next.future.slice(0, 25),
+      };
+      activeOutfitHistoryRef.current = capped;
+      setActiveOutfitHistory(capped);
+      if (historySaveTimerRef.current) {
+        clearTimeout(historySaveTimerRef.current);
+        historySaveTimerRef.current = null;
+      }
+      if (opts?.immediate) {
+        void setStudioMeta("activeOutfitHistory", capped);
+        return;
+      }
+      historySaveTimerRef.current = setTimeout(() => {
+        historySaveTimerRef.current = null;
+        void setStudioMeta("activeOutfitHistory", activeOutfitHistoryRef.current);
+      }, 300);
+    },
+    []
+  );
+
   const updateActiveOutfitDraft = useCallback(
     (draft: OutfitDraft | null, opts?: { immediate?: boolean }) => {
       activeOutfitDraftRef.current = draft;
@@ -2475,6 +2520,9 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     activeOutfitDraft,
     activeOutfitDraftRef,
     updateActiveOutfitDraft,
+    activeOutfitHistory,
+    activeOutfitHistoryRef,
+    updateActiveOutfitHistory,
     saveDraftAsOutfit,
     restoreOutfitRevision,
     duplicateCustomOutfit,

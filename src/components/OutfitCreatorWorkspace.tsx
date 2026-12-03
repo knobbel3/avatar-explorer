@@ -1,16 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
+  Bookmark,
   Check,
   FilePlus2,
   History,
+  Layers,
   Loader2,
   Redo2,
   RotateCcw,
   Save,
+  Shirt,
+  ShoppingBag,
   Undo2,
+  User,
 } from "lucide-react";
 import { useStudio } from "@/components/StudioProvider";
 import {
@@ -32,17 +37,32 @@ import type {
   OutfitAssetEntry,
   OutfitBodyColors,
   OutfitDraft,
+  OutfitDraftSnapshot,
   OutfitItemAdjustment,
   OutfitRecipe,
   OutfitScales,
   RobloxOutfitSpecResponse,
+  SavedWardrobeItem,
 } from "@/lib/types";
+import {
+  CreatorCatalogTab,
+  type CatalogCreatorFilter,
+} from "./creator/CreatorCatalogTab";
+import { CreatorWearingStrip } from "./creator/CreatorWearingStrip";
+import {
+  ItemDetailModal,
+  type ItemDetailTarget,
+} from "./creator/ItemDetailModal";
+import { LoadPlayerPopover } from "./creator/LoadPlayerPopover";
+import { OutfitsLibraryTab } from "./library/OutfitsLibraryTab";
+import { WardrobeLibraryTab } from "./library/WardrobeLibraryTab";
 import {
   OutfitCreatorStage,
   type OutfitCreatorStageHandle,
 } from "./outfits/OutfitCreatorStage";
 import { OutfitInspectorPane } from "./outfits/OutfitInspectorPane";
-import { OutfitSourcesPane } from "./outfits/OutfitSourcesPane";
+
+export type CreatorCanvasTab = "catalog" | "saved" | "outfits" | "wearing" | "body";
 
 interface PassiveAssetPatch {
   price: number | null;
@@ -54,7 +74,14 @@ interface PassiveAssetPatch {
   bundle?: CachedBundleInfo | null;
 }
 
-const MAX_UNDO_HISTORY = 50;
+function normalizeCreatorTab(raw: string | null): CreatorCanvasTab | null {
+  if (raw === "catalog") return "catalog";
+  if (raw === "saved" || raw === "accessories" || raw === "wardrobe") return "saved";
+  if (raw === "outfits") return "outfits";
+  if (raw === "wearing") return "wearing";
+  if (raw === "body") return "body";
+  return null;
+}
 
 function formatRevisionTime(ts: number): string {
   try {
@@ -69,17 +96,40 @@ function formatRevisionTime(ts: number): string {
   }
 }
 
+function isSnapshotMeaningful(draft: OutfitDraft): boolean {
+  return Boolean(
+    draft.dirty ||
+      draft.linkedOutfitId !== null ||
+      draft.recipe.items.length > 0 ||
+      draft.name !== "Untitled Outfit"
+  );
+}
+
+function toSnapshot(d: OutfitDraft): OutfitDraftSnapshot {
+  return {
+    name: d.name,
+    linkedOutfitId: d.linkedOutfitId,
+    recipe: cloneOutfitRecipe(d.recipe),
+  };
+}
+
 export function OutfitCreatorWorkspace() {
   const searchParams = useSearchParams();
   const {
     hydrated,
+    prefs,
     authNonce,
     setAccountOpen,
     outfitsMap,
     outfitsMapRef,
+    allOutfitItems,
+    allWardrobeItems,
     wardrobeMapRef,
     activeOutfitDraftRef,
     updateActiveOutfitDraft,
+    activeOutfitHistory,
+    activeOutfitHistoryRef,
+    updateActiveOutfitHistory,
     saveDraftAsOutfit,
     restoreOutfitRevision,
     pushToast,
@@ -95,23 +145,41 @@ export function OutfitCreatorWorkspace() {
   const draftRef = useRef<OutfitDraft>(draft);
   draftRef.current = draft;
 
-  const [past, setPast] = useState<OutfitRecipe[]>([]);
-  const pastRef = useRef<OutfitRecipe[]>(past);
-  pastRef.current = past;
-
-  const [future, setFuture] = useState<OutfitRecipe[]>([]);
-  const futureRef = useRef<OutfitRecipe[]>(future);
-  futureRef.current = future;
   const lastContinuousUndoAtRef = useRef(0);
 
+  const [activeTab, setActiveTab] = useState<CreatorCanvasTab>("catalog");
+  const [stageExpanded, setStageExpanded] = useState(false);
+  const [selectedAssetId, setSelectedAssetId] = useState<number | null>(null);
   const [hiddenAssetIds, setHiddenAssetIds] = useState<Set<number>>(() => new Set());
   const [pendingCustomThumb, setPendingCustomThumb] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [importingHandoff, setImportingHandoff] = useState(false);
+  const [refreshingDraftPrices, setRefreshingDraftPrices] = useState(false);
+
+  const [inspectTarget, setInspectTarget] = useState<ItemDetailTarget | null>(null);
+  const [creatorFilter, setCreatorFilter] = useState<CatalogCreatorFilter | null>(null);
+
+  const [initialInspectOutfitId, setInitialInspectOutfitId] = useState<string | null>(null);
+  const [initialTagItemKey, setInitialTagItemKey] = useState<string | null>(null);
+  const [outfitAssetFilter, setOutfitAssetFilter] = useState<{
+    id: number;
+    name: string;
+  } | null>(null);
 
   const linkedOutfit = draft.linkedOutfitId
     ? outfitsMap.get(draft.linkedOutfitId) || null
     : null;
+
+  const equippedAssetIds = useMemo(() => {
+    const s = new Set<number>();
+    for (const item of draft.recipe.items) s.add(item.assetId);
+    return s;
+  }, [draft.recipe.items]);
+
+  const wearablesCount = useMemo(
+    () => draft.recipe.items.filter(isWearableAsset).length,
+    [draft.recipe.items]
+  );
 
   const setDraftAndPersist = useCallback(
     (next: OutfitDraft, opts?: { immediate?: boolean }) => {
@@ -125,21 +193,23 @@ export function OutfitCreatorWorkspace() {
   const applyRecipeEdit = useCallback(
     (
       updater: (prev: OutfitRecipe) => OutfitRecipe,
-      opts?: { continuous?: boolean; nextName?: string; linkedOutfitId?: string | null; resetHidden?: boolean }
+      opts?: {
+        continuous?: boolean;
+        nextName?: string;
+        linkedOutfitId?: string | null;
+        resetHidden?: boolean;
+      }
     ) => {
       const current = draftRef.current;
       const nextRecipe = updater(current.recipe);
       const now = Date.now();
 
       const pushUndoSnapshot = () => {
-        const nextPast = [
-          ...pastRef.current.slice(-(MAX_UNDO_HISTORY - 1)),
-          cloneOutfitRecipe(current.recipe),
-        ];
-        pastRef.current = nextPast;
-        setPast(nextPast);
-        futureRef.current = [];
-        setFuture([]);
+        const curHistory = activeOutfitHistoryRef.current;
+        updateActiveOutfitHistory({
+          past: [...curHistory.past.slice(-24), toSnapshot(current)],
+          future: [],
+        });
       };
 
       if (opts?.continuous) {
@@ -166,82 +236,104 @@ export function OutfitCreatorWorkspace() {
         recipe: nextRecipe,
       });
     },
-    [setDraftAndPersist]
+    [activeOutfitHistoryRef, setDraftAndPersist, updateActiveOutfitHistory]
   );
 
-  const loadOutfitCleanly = useCallback(
-    (nextRecipe: OutfitRecipe, nextName: string, linkedOutfitId: string | null, dirty: boolean) => {
-      const cleanRecipe = cloneOutfitRecipe(nextRecipe);
-      pastRef.current = [];
-      futureRef.current = [];
-      setPast([]);
-      setFuture([]);
+  const replaceDraftWithUndo = useCallback(
+    (
+      nextRecipe: OutfitRecipe,
+      nextName: string,
+      linkedOutfitId: string | null,
+      dirty: boolean
+    ) => {
+      const current = draftRef.current;
+      if (isSnapshotMeaningful(current)) {
+        const curHistory = activeOutfitHistoryRef.current;
+        updateActiveOutfitHistory(
+          {
+            past: [...curHistory.past.slice(-24), toSnapshot(current)],
+            future: [],
+          },
+          { immediate: true }
+        );
+      }
+      lastContinuousUndoAtRef.current = 0;
       setHiddenAssetIds(new Set());
+      setSelectedAssetId(null);
       setPendingCustomThumb(null);
       setHistoryOpen(false);
-      lastContinuousUndoAtRef.current = 0;
       setDraftAndPersist(
         {
           name: nextName,
           linkedOutfitId,
           dirty,
           updatedAt: Date.now(),
-          recipe: cleanRecipe,
+          recipe: cloneOutfitRecipe(nextRecipe),
         },
         { immediate: true }
       );
     },
-    [setDraftAndPersist]
+    [activeOutfitHistoryRef, setDraftAndPersist, updateActiveOutfitHistory]
   );
 
   const handleUndo = useCallback(() => {
-    const prevPast = pastRef.current;
-    if (prevPast.length === 0) return;
+    const curHistory = activeOutfitHistoryRef.current;
+    if (curHistory.past.length === 0) return;
 
-    const previous = prevPast[prevPast.length - 1];
-    const rest = prevPast.slice(0, -1);
+    const previous = curHistory.past[curHistory.past.length - 1];
+    const rest = curHistory.past.slice(0, -1);
     const current = draftRef.current;
-    const nextFuture = [
-      cloneOutfitRecipe(current.recipe),
-      ...futureRef.current.slice(0, MAX_UNDO_HISTORY - 1),
-    ];
 
-    pastRef.current = rest;
-    futureRef.current = nextFuture;
-    setPast(rest);
-    setFuture(nextFuture);
+    updateActiveOutfitHistory(
+      {
+        past: rest,
+        future: [toSnapshot(current), ...curHistory.future.slice(0, 24)],
+      },
+      { immediate: true }
+    );
+    lastContinuousUndoAtRef.current = 0;
     setPendingCustomThumb(null);
-    setDraftAndPersist({
-      ...current,
-      dirty: true,
-      updatedAt: Date.now(),
-      recipe: cloneOutfitRecipe(previous),
-    });
-  }, [setDraftAndPersist]);
+    setHiddenAssetIds(new Set());
+    setDraftAndPersist(
+      {
+        name: previous.name,
+        linkedOutfitId: previous.linkedOutfitId,
+        dirty: true,
+        updatedAt: Date.now(),
+        recipe: cloneOutfitRecipe(previous.recipe),
+      },
+      { immediate: true }
+    );
+  }, [activeOutfitHistoryRef, setDraftAndPersist, updateActiveOutfitHistory]);
 
   const handleRedo = useCallback(() => {
-    const prevFuture = futureRef.current;
-    if (prevFuture.length === 0) return;
+    const curHistory = activeOutfitHistoryRef.current;
+    if (curHistory.future.length === 0) return;
 
-    const [nextRec, ...rest] = prevFuture;
+    const [nextSnap, ...rest] = curHistory.future;
     const current = draftRef.current;
-    const nextPast = [
-      ...pastRef.current.slice(-(MAX_UNDO_HISTORY - 1)),
-      cloneOutfitRecipe(current.recipe),
-    ];
 
-    futureRef.current = rest;
-    pastRef.current = nextPast;
-    setFuture(rest);
-    setPast(nextPast);
+    updateActiveOutfitHistory(
+      {
+        past: [...curHistory.past.slice(-24), toSnapshot(current)],
+        future: rest,
+      },
+      { immediate: true }
+    );
+    lastContinuousUndoAtRef.current = 0;
     setPendingCustomThumb(null);
-    setDraftAndPersist({
-      ...current,
-      dirty: true,
-      updatedAt: Date.now(),
-      recipe: cloneOutfitRecipe(nextRec),
-    });
-  }, [setDraftAndPersist]);
+    setHiddenAssetIds(new Set());
+    setDraftAndPersist(
+      {
+        name: nextSnap.name,
+        linkedOutfitId: nextSnap.linkedOutfitId,
+        dirty: true,
+        updatedAt: Date.now(),
+        recipe: cloneOutfitRecipe(nextSnap.recipe),
+      },
+      { immediate: true }
+    );
+  }, [activeOutfitHistoryRef, setDraftAndPersist, updateActiveOutfitHistory]);
 
   const handleSave = useCallback(
     (mode: "save" | "save-as-new") => {
@@ -295,7 +387,7 @@ export function OutfitCreatorWorkspace() {
 
     const stripQuery = () => {
       if (typeof window !== "undefined") {
-        window.history.replaceState({}, "", "/outfits");
+        window.history.replaceState({}, "", "/creator");
       }
     };
 
@@ -322,6 +414,7 @@ export function OutfitCreatorWorkspace() {
           return {
             assetId,
             assetType: info.assetType || "Accessory",
+            ...(typeof info.assetTypeId === "number" ? { assetTypeId: info.assetTypeId } : {}),
             cached: {
               name: info.name || `Asset ${assetId}`,
               creatorName: info.creatorName,
@@ -334,10 +427,24 @@ export function OutfitCreatorWorkspace() {
           };
         }
       } catch {
-        // ignore metadata lookup failure; composer can still load raw AssetId
+        // ignore metadata lookup failure
       }
       return { assetId, assetType: "Accessory" };
     };
+
+    const tabParam = normalizeCreatorTab(searchParams.get("tab"));
+    const inspectOutfitParam = searchParams.get("inspectOutfit");
+    const tagItemParam = searchParams.get("tagItem");
+
+    if (tabParam) setActiveTab(tabParam);
+    if (inspectOutfitParam) {
+      setActiveTab("outfits");
+      setInitialInspectOutfitId(inspectOutfitParam);
+    }
+    if (tagItemParam) {
+      setActiveTab("saved");
+      setInitialTagItemKey(tagItemParam);
+    }
 
     const isNew = searchParams.get("new") === "1";
     const outfitIdParam = searchParams.get("outfitId");
@@ -348,8 +455,8 @@ export function OutfitCreatorWorkspace() {
     const startAssetsParam = searchParams.get("startAssets");
 
     if (isNew) {
-      const fresh = createDefaultOutfitDraft();
-      loadOutfitCleanly(fresh.recipe, fresh.name, null, false);
+      const fresh = createDefaultOutfitDraft(draftRef.current.recipe.rigType);
+      replaceDraftWithUndo(fresh.recipe, fresh.name, null, false);
       stripQuery();
       return;
     }
@@ -357,7 +464,7 @@ export function OutfitCreatorWorkspace() {
     if (outfitIdParam) {
       const found = outfitsMapRef.current.get(outfitIdParam);
       if (found) {
-        loadOutfitCleanly(found.recipe, found.name, found.id, false);
+        replaceDraftWithUndo(found.recipe, found.name, found.id, false);
       } else {
         pushToast("Saved outfit not found", "error");
       }
@@ -379,8 +486,8 @@ export function OutfitCreatorWorkspace() {
           }
           const suggested =
             data.user?.username || data.user?.displayName || `Player ${uid}`;
-          loadOutfitCleanly(data.recipe, suggested, null, true);
-          pushToast(`Loaded @${suggested} into Outfit Creator`, "success");
+          replaceDraftWithUndo(data.recipe, suggested, null, true);
+          pushToast(`Loaded @${suggested} onto stage`, "success");
         } catch (err) {
           pushToast(err instanceof Error ? err.message : "Failed to import player", "error");
         } finally {
@@ -403,8 +510,8 @@ export function OutfitCreatorWorkspace() {
           if (!res.ok || !data.recipe) {
             throw new Error(data.error || `Failed to load outfit (HTTP ${res.status})`);
           }
-          loadOutfitCleanly(data.recipe, data.name || `Outfit ${oid}`, null, true);
-          pushToast(`Loaded "${data.name || oid}" into Outfit Creator`, "success");
+          replaceDraftWithUndo(data.recipe, data.name || `Outfit ${oid}`, null, true);
+          pushToast(`Loaded "${data.name || oid}" onto stage`, "success");
         } catch (err) {
           pushToast(err instanceof Error ? err.message : "Failed to load outfit", "error");
         } finally {
@@ -435,7 +542,7 @@ export function OutfitCreatorWorkspace() {
             for (const entry of entries) {
               nextRecipe = equipAssetOnRecipe(nextRecipe, entry);
             }
-            loadOutfitCleanly(nextRecipe, "Custom Outfit", null, true);
+            replaceDraftWithUndo(nextRecipe, "Custom Outfit", null, true);
             pushToast(`Started new outfit with ${entries.length} items`, "success");
           } else {
             applyRecipeEdit((prev) => {
@@ -457,13 +564,18 @@ export function OutfitCreatorWorkspace() {
           stripQuery();
         }
       })();
+      return;
+    }
+
+    if (tabParam || inspectOutfitParam || tagItemParam) {
+      stripQuery();
     }
   }, [
     applyRecipeEdit,
     hydrated,
-    loadOutfitCleanly,
     outfitsMapRef,
     pushToast,
+    replaceDraftWithUndo,
     searchParams,
     wardrobeMapRef,
   ]);
@@ -562,9 +674,7 @@ export function OutfitCreatorWorkspace() {
       }
     }
 
-    if (cachedPatches.size > 0) {
-      applyPatchesToDraft(cachedPatches);
-    }
+    if (cachedPatches.size > 0) applyPatchesToDraft(cachedPatches);
     if (fetchIds.length === 0) return;
 
     let cancelled = false;
@@ -586,7 +696,7 @@ export function OutfitCreatorWorkspace() {
             const data = (await res.json()) as { items?: typeof mergedPatches };
             Object.assign(mergedPatches, data.items || {});
           } catch {
-            // ignore network hiccup during passive bundle lookup
+            // ignore network hiccup
           }
         }
 
@@ -603,9 +713,7 @@ export function OutfitCreatorWorkspace() {
         }
         applyPatchesToDraft(freshPatches);
       } finally {
-        for (const id of fetchIds) {
-          hydratingAssetIdsRef.current.delete(id);
-        }
+        for (const id of fetchIds) hydratingAssetIdsRef.current.delete(id);
       }
     })();
 
@@ -614,11 +722,143 @@ export function OutfitCreatorWorkspace() {
     };
   }, [hydrated, missingBundleIdsKey, setDraftAndPersist]);
 
+  const handleToggleAsset = useCallback(
+    (entry: OutfitAssetEntry) => {
+      applyRecipeEdit((prev) => toggleAssetOnRecipe(prev, entry).recipe);
+    },
+    [applyRecipeEdit]
+  );
+
+  const handleToggleBundleAll = useCallback(
+    (entries: OutfitAssetEntry[]) => {
+      if (entries.length === 0) return;
+      applyRecipeEdit((prev) => {
+        const prevIds = new Set(prev.items.map((i) => i.assetId));
+        const allEquipped = entries.every((e) => prevIds.has(e.assetId));
+        let next = cloneOutfitRecipe(prev);
+        if (allEquipped) {
+          for (const e of entries) next = removeAssetFromRecipe(next, e.assetId);
+        } else {
+          for (const e of entries) next = equipAssetOnRecipe(next, e);
+        }
+        return next;
+      });
+    },
+    [applyRecipeEdit]
+  );
+
+  const handleRemoveAsset = useCallback(
+    (assetId: number) => {
+      applyRecipeEdit((prev) => removeAssetFromRecipe(prev, assetId));
+      setHiddenAssetIds((prev) => {
+        if (!prev.has(assetId)) return prev;
+        const next = new Set(prev);
+        next.delete(assetId);
+        return next;
+      });
+      setSelectedAssetId((cur) => (cur === assetId ? null : cur));
+    },
+    [applyRecipeEdit]
+  );
+
+  const handleClearWearables = useCallback(() => {
+    applyRecipeEdit(
+      (prev) => ({
+        ...cloneOutfitRecipe(prev),
+        items: prev.items.filter(isAnimationAsset),
+      }),
+      { resetHidden: true }
+    );
+    setSelectedAssetId(null);
+  }, [applyRecipeEdit]);
+
+  const handleSelectWearableFromStrip = useCallback((assetId: number) => {
+    setSelectedAssetId(assetId);
+    setActiveTab("wearing");
+    requestAnimationFrame(() => {
+      const row = document.querySelector(`[data-asset-id="${assetId}"]`);
+      row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  }, []);
+
+  const handleMoreFromCreator = useCallback(
+    (creatorName: string, creatorType?: "User" | "Group" | null) => {
+      setCreatorFilter({ name: creatorName, type: creatorType ?? null });
+      setActiveTab("catalog");
+    },
+    []
+  );
+
+  const handleRefreshDraftPrices = useCallback(async () => {
+    const wearables = draftRef.current.recipe.items.filter(isWearableAsset);
+    if (wearables.length === 0 || refreshingDraftPrices) return;
+    setRefreshingDraftPrices(true);
+    try {
+      const merged: Record<string, PassiveAssetPatch> = {};
+      for (let i = 0; i < wearables.length; i += 100) {
+        const chunk = wearables.slice(i, i + 100);
+        const res = await fetch("/api/catalog/refresh-prices", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            items: chunk.map((w) => ({ id: w.assetId, itemType: "Asset" })),
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { items?: typeof merged };
+          Object.assign(merged, data.items || {});
+        }
+      }
+      const now = Date.now();
+      const current = draftRef.current;
+      const nextItems = current.recipe.items.map((item) => {
+        const p = merged[`Asset:${item.assetId}`];
+        if (!p) return item;
+        return {
+          ...item,
+          ...(p.assetType && item.assetType === "Asset" ? { assetType: p.assetType } : {}),
+          cached: {
+            name: p.name || item.cached?.name || `Asset ${item.assetId}`,
+            creatorName: p.creatorName ?? item.cached?.creatorName ?? null,
+            price: p.price ?? null,
+            isOffSale: p.isOffSale ?? null,
+            thumbnailUrl: p.thumbnailUrl ?? item.cached?.thumbnailUrl ?? null,
+            priceCheckedAt: now,
+            ...(p.bundle !== undefined ? { bundle: p.bundle } : item.cached?.bundle ? { bundle: item.cached.bundle } : {}),
+          },
+        };
+      });
+      setDraftAndPersist({
+        ...current,
+        recipe: { ...current.recipe, items: nextItems },
+      });
+      pushToast("Updated prices for worn items", "success");
+    } catch {
+      pushToast("Failed to refresh prices", "error");
+    } finally {
+      setRefreshingDraftPrices(false);
+    }
+  }, [pushToast, refreshingDraftPrices, setDraftAndPersist]);
+
+  const wardrobeToEntry = (item: SavedWardrobeItem): OutfitAssetEntry => ({
+    assetId: item.id,
+    assetType: item.assetType,
+    cached: {
+      name: item.name,
+      creatorName: item.creatorName,
+      price: item.price,
+      isOffSale: item.isOffSale,
+      thumbnailUrl: item.thumbnailUrl,
+      priceCheckedAt: item.priceCheckedAt,
+    },
+  });
+
   const revisions = linkedOutfit?.revisions ?? [];
+  const { past, future } = activeOutfitHistory;
 
   return (
     <main className="oc-shell">
-      {/* Top Editor Action Bar */}
+      {/* Slim Creator Action Toolbar */}
       <div className="oc-toolbar">
         <div className="oc-toolbar-left">
           <div className="oc-name-wrap">
@@ -645,26 +885,12 @@ export function OutfitCreatorWorkspace() {
             )}
           </div>
 
-          <button
-            type="button"
-            className="pill-btn"
-            title="Start a blank mannequin draft"
-            onClick={() => {
-              const fresh = createDefaultOutfitDraft(draft.recipe.rigType);
-              loadOutfitCleanly(fresh.recipe, fresh.name, null, false);
-              pushToast("Started new blank outfit");
-            }}
-          >
-            <FilePlus2 size={13} />
-            <span>New</span>
-          </button>
-
           <div className="oc-undo-group">
             <button
               type="button"
               className="icon-btn"
               disabled={past.length === 0}
-              title="Undo (Ctrl+Z)"
+              title={past.length > 0 ? `Undo (${past.length}) · Ctrl+Z` : "Undo (Ctrl+Z)"}
               onClick={handleUndo}
             >
               <Undo2 size={14} />
@@ -673,12 +899,35 @@ export function OutfitCreatorWorkspace() {
               type="button"
               className="icon-btn"
               disabled={future.length === 0}
-              title="Redo (Ctrl+Shift+Z)"
+              title={future.length > 0 ? `Redo (${future.length}) · Ctrl+Shift+Z` : "Redo (Ctrl+Shift+Z)"}
               onClick={handleRedo}
             >
               <Redo2 size={14} />
             </button>
           </div>
+
+          <button
+            type="button"
+            className="pill-btn"
+            title="Start a blank mannequin draft (Undoable)"
+            onClick={() => {
+              const fresh = createDefaultOutfitDraft(draft.recipe.rigType);
+              replaceDraftWithUndo(fresh.recipe, fresh.name, null, false);
+              pushToast("Started new blank outfit");
+            }}
+          >
+            <FilePlus2 size={13} />
+            <span>New</span>
+          </button>
+
+          <LoadPlayerPopover
+            onLoadedAvatar={(spec) => {
+              const suggested =
+                spec.user.username || spec.user.displayName || `Player ${spec.user.id}`;
+              replaceDraftWithUndo(spec.recipe, suggested, null, true);
+              pushToast(`Loaded @${suggested} onto stage`, "success");
+            }}
+          />
         </div>
 
         <div className="oc-toolbar-right">
@@ -724,17 +973,17 @@ export function OutfitCreatorWorkspace() {
                         type="button"
                         className="chip-btn"
                         onClick={() => {
-                          const snapshot = cloneOutfitRecipe(draftRef.current.recipe);
+                          const snapshot = toSnapshot(draftRef.current);
                           const restored = restoreOutfitRevision(linkedOutfit.id, idx);
                           if (restored) {
-                            const nextPast = [
-                              ...pastRef.current.slice(-(MAX_UNDO_HISTORY - 1)),
-                              snapshot,
-                            ];
-                            pastRef.current = nextPast;
-                            futureRef.current = [];
-                            setPast(nextPast);
-                            setFuture([]);
+                            const curHistory = activeOutfitHistoryRef.current;
+                            updateActiveOutfitHistory(
+                              {
+                                past: [...curHistory.past.slice(-24), snapshot],
+                                future: [],
+                              },
+                              { immediate: true }
+                            );
                             setHiddenAssetIds(new Set());
                             setPendingCustomThumb(null);
                             setHistoryOpen(false);
@@ -786,132 +1035,258 @@ export function OutfitCreatorWorkspace() {
         </div>
       </div>
 
-      {/* 3-Pane Studio */}
-      <div className="oc-grid">
-        <OutfitSourcesPane
-          recipe={draft.recipe}
-          onToggleAsset={(entry) => {
-            applyRecipeEdit((prev) => toggleAssetOnRecipe(prev, entry).recipe);
-          }}
-          onToggleBundleItems={(entries) => {
-            if (entries.length === 0) return;
-            applyRecipeEdit((prev) => {
-              const prevIds = new Set(prev.items.map((i) => i.assetId));
-              const allEquipped = entries.every((e) => prevIds.has(e.assetId));
-              let next = cloneOutfitRecipe(prev);
-              if (allEquipped) {
-                for (const e of entries) {
-                  next = removeAssetFromRecipe(next, e.assetId);
-                }
-              } else {
-                for (const e of entries) {
-                  next = equipAssetOnRecipe(next, e);
-                }
-              }
-              return next;
-            });
-          }}
-          onReplaceOutfit={(nextRecipe, suggestedName, linkedId) => {
-            applyRecipeEdit(() => cloneOutfitRecipe(nextRecipe), {
-              nextName: suggestedName || draft.name,
-              linkedOutfitId: linkedId ?? null,
-              resetHidden: true,
-            });
-          }}
-          onMixItems={(items, opts) => {
-            applyRecipeEdit((prev) => {
-              let next = cloneOutfitRecipe(prev);
-              if (opts?.mode === "replace") {
-                next.items = next.items.filter(isAnimationAsset);
-              }
-              if (opts?.bodyFromRecipe) {
-                next.rigType = opts.bodyFromRecipe.rigType;
-                next.bodyColors = { ...opts.bodyFromRecipe.bodyColors };
-                next.scales = { ...opts.bodyFromRecipe.scales };
-              }
-              for (const item of items) {
-                next = equipAssetOnRecipe(next, item);
-              }
-              return next;
-            });
-          }}
-        />
+      {/* Adaptive 2-Zone Creator Grid */}
+      <div className="creator-grid" data-stage-expanded={stageExpanded ? "true" : "false"}>
+        {/* Left Rail: Persistent Live 3D Stage + Compact Wearing Strip */}
+        <div className="creator-left-rail">
+          <OutfitCreatorStage
+            ref={stageRef}
+            recipe={draft.recipe}
+            hiddenAssetIds={hiddenAssetIds}
+            selectedAssetId={selectedAssetId}
+            expanded={stageExpanded}
+            hasCustomAngleLock={Boolean(pendingCustomThumb)}
+            authNonce={authNonce}
+            onToggleExpand={() => setStageExpanded((v) => !v)}
+            onRequireAuth={() => setAccountOpen(true)}
+            onCaptureCustomAngle={(url) => {
+              setPendingCustomThumb(url);
+              pushToast("Captured current camera angle for thumbnail", "success");
+            }}
+            onClearCustomAngle={() => {
+              setPendingCustomThumb(null);
+              pushToast("Thumbnail reset to auto front studio view");
+            }}
+          />
 
-        <OutfitCreatorStage
-          ref={stageRef}
-          recipe={draft.recipe}
-          hiddenAssetIds={hiddenAssetIds}
-          hasCustomAngleLock={Boolean(pendingCustomThumb)}
-          authNonce={authNonce}
-          onRequireAuth={() => setAccountOpen(true)}
-          onCaptureCustomAngle={(url) => {
-            setPendingCustomThumb(url);
-            pushToast("Captured current camera angle for thumbnail", "success");
-          }}
-          onClearCustomAngle={() => {
-            setPendingCustomThumb(null);
-            pushToast("Thumbnail reset to auto front studio view");
-          }}
-        />
+          <CreatorWearingStrip
+            recipe={draft.recipe}
+            hiddenAssetIds={hiddenAssetIds}
+            selectedAssetId={selectedAssetId}
+            onSelectWearable={handleSelectWearableFromStrip}
+            onRemoveAsset={handleRemoveAsset}
+            onInspectAsset={(assetId) => setInspectTarget({ id: assetId, itemType: "Asset" })}
+            onClearWearables={handleClearWearables}
+            onOpenWearingTab={() => setActiveTab("wearing")}
+          />
+        </div>
 
-        <OutfitInspectorPane
-          recipe={draft.recipe}
-          hiddenAssetIds={hiddenAssetIds}
-          onToggleHideAsset={(assetId) => {
-            setHiddenAssetIds((prev) => {
-              const next = new Set(prev);
-              if (next.has(assetId)) next.delete(assetId);
-              else next.add(assetId);
-              return next;
-            });
-          }}
-          onRemoveAsset={(assetId) => {
-            applyRecipeEdit((prev) => removeAssetFromRecipe(prev, assetId));
-            setHiddenAssetIds((prev) => {
-              if (!prev.has(assetId)) return prev;
-              const next = new Set(prev);
-              next.delete(assetId);
-              return next;
-            });
-          }}
-          onClearWearables={() => {
-            applyRecipeEdit(
-              (prev) => ({
-                ...cloneOutfitRecipe(prev),
-                items: prev.items.filter(isAnimationAsset),
-              }),
-              { resetHidden: true }
-            );
-          }}
-          onUpdateAssetMeta={(assetId, meta: OutfitItemAdjustment | undefined) => {
-            applyRecipeEdit((prev) => updateAssetMetaOnRecipe(prev, assetId, meta), {
-              continuous: true,
-            });
-          }}
-          onChangeRigType={(rigType) => {
-            if (draftRef.current.recipe.rigType === rigType) return;
-            applyRecipeEdit((prev) => ({ ...cloneOutfitRecipe(prev), rigType }));
-          }}
-          onChangeBodyColors={(patch: Partial<OutfitBodyColors>) => {
-            applyRecipeEdit(
-              (prev) => ({
-                ...cloneOutfitRecipe(prev),
-                bodyColors: { ...prev.bodyColors, ...patch },
-              }),
-              { continuous: true }
-            );
-          }}
-          onChangeScales={(patch: Partial<OutfitScales>) => {
-            applyRecipeEdit(
-              (prev) => ({
-                ...cloneOutfitRecipe(prev),
-                scales: { ...prev.scales, ...patch },
-              }),
-              { continuous: true }
-            );
-          }}
-        />
+        {/* Right Primary Canvas: Browse/Organize + Avatar Inspector */}
+        <section className="creator-right-canvas" aria-label="Creator Workspace">
+          <div className="creator-mode-tabs" role="tablist" aria-label="Creator modes">
+            <div className="creator-mode-group">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "catalog"}
+                className={`creator-mode-tab ${activeTab === "catalog" ? "active" : ""}`}
+                onClick={() => setActiveTab("catalog")}
+              >
+                <ShoppingBag size={14} />
+                <span>Catalog</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "saved"}
+                className={`creator-mode-tab ${activeTab === "saved" ? "active" : ""}`}
+                onClick={() => setActiveTab("saved")}
+              >
+                <Bookmark size={14} />
+                <span>Saved Items</span>
+                <span className="count-pill">{allWardrobeItems.length}</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "outfits"}
+                className={`creator-mode-tab ${activeTab === "outfits" ? "active" : ""}`}
+                onClick={() => setActiveTab("outfits")}
+              >
+                <Layers size={14} />
+                <span>Saved Outfits</span>
+                <span className="count-pill">{allOutfitItems.length}</span>
+              </button>
+            </div>
+
+            <div className="creator-mode-divider" aria-hidden="true" />
+
+            <div className="creator-mode-group">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "wearing"}
+                className={`creator-mode-tab ${activeTab === "wearing" ? "active" : ""}`}
+                onClick={() => setActiveTab("wearing")}
+              >
+                <Shirt size={14} />
+                <span>Wearing</span>
+                <span className="count-pill">{wearablesCount}</span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "body"}
+                className={`creator-mode-tab ${activeTab === "body" ? "active" : ""}`}
+                onClick={() => setActiveTab("body")}
+              >
+                <User size={14} />
+                <span>Body · {draft.recipe.rigType}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="creator-canvas-body">
+            {activeTab === "catalog" && (
+              <CreatorCatalogTab
+                equippedAssetIds={equippedAssetIds}
+                authNonce={authNonce}
+                creatorFilter={creatorFilter}
+                onClearCreatorFilter={() => setCreatorFilter(null)}
+                onTryAsset={handleToggleAsset}
+                onInspectItem={(t) => setInspectTarget(t)}
+                onRequireAuth={() => setAccountOpen(true)}
+              />
+            )}
+
+            {activeTab === "saved" && (
+              <div className="creator-embedded-lib">
+                <WardrobeLibraryTab
+                  cardSize={Math.min(prefs.cardSize, 185)}
+                  initialTagItemKey={initialTagItemKey}
+                  equippedAssetIds={equippedAssetIds}
+                  onViewOutfitsUsingAsset={(id, name) => {
+                    setOutfitAssetFilter({ id, name });
+                    setActiveTab("outfits");
+                  }}
+                  onTryAsset={(item) => {
+                    if (item.itemType === "Asset") {
+                      handleToggleAsset(wardrobeToEntry(item));
+                    } else {
+                      setInspectTarget({
+                        id: item.id,
+                        itemType: "Bundle",
+                        initialData: item,
+                      });
+                    }
+                  }}
+                  onInspectItem={(t) => setInspectTarget(t)}
+                  onMoreFromCreator={(name) => handleMoreFromCreator(name)}
+                  onAddSelectedToDraft={(items) => {
+                    if (items.length === 0) return;
+                    applyRecipeEdit((prev) => {
+                      let next = prev;
+                      for (const item of items) {
+                        next = equipAssetOnRecipe(next, wardrobeToEntry(item));
+                      }
+                      return next;
+                    });
+                    pushToast(`Added ${items.length} items to active outfit`, "success");
+                  }}
+                  onStartOutfitFromSelected={(items) => {
+                    if (items.length === 0) return;
+                    let next = createDefaultOutfitRecipe("R15");
+                    for (const item of items) {
+                      next = equipAssetOnRecipe(next, wardrobeToEntry(item));
+                    }
+                    replaceDraftWithUndo(next, "Custom Outfit", null, true);
+                    pushToast(`Started new outfit with ${items.length} items`, "success");
+                  }}
+                />
+              </div>
+            )}
+
+            {activeTab === "outfits" && (
+              <div className="creator-embedded-lib">
+                <OutfitsLibraryTab
+                  cardSize={Math.min(prefs.cardSize, 195)}
+                  initialInspectId={initialInspectOutfitId}
+                  filterAsset={outfitAssetFilter}
+                  activeLinkedOutfitId={draft.linkedOutfitId}
+                  equippedAssetIds={equippedAssetIds}
+                  onClearFilterAsset={() => setOutfitAssetFilter(null)}
+                  onLoadOutfit={(outfit) => {
+                    replaceDraftWithUndo(outfit.recipe, outfit.name, outfit.id, false);
+                    pushToast(`Loaded "${outfit.name}" onto stage`, "success");
+                  }}
+                  onNewOutfit={() => {
+                    const fresh = createDefaultOutfitDraft(draft.recipe.rigType);
+                    replaceDraftWithUndo(fresh.recipe, fresh.name, null, false);
+                    pushToast("Started new blank outfit");
+                  }}
+                  onTryAsset={handleToggleAsset}
+                  onInspectItem={(t) => setInspectTarget(t)}
+                />
+              </div>
+            )}
+
+            {(activeTab === "wearing" || activeTab === "body") && (
+              <OutfitInspectorPane
+                mode={activeTab}
+                recipe={draft.recipe}
+                hiddenAssetIds={hiddenAssetIds}
+                selectedAssetId={selectedAssetId}
+                refreshingPrices={refreshingDraftPrices}
+                onSelectAsset={setSelectedAssetId}
+                onInspectItem={(t) => setInspectTarget(t)}
+                onRefreshPrices={() => void handleRefreshDraftPrices()}
+                onToggleHideAsset={(assetId) => {
+                  setHiddenAssetIds((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(assetId)) next.delete(assetId);
+                    else next.add(assetId);
+                    return next;
+                  });
+                }}
+                onRemoveAsset={handleRemoveAsset}
+                onClearWearables={handleClearWearables}
+                onUpdateAssetMeta={(assetId, meta: OutfitItemAdjustment | undefined) => {
+                  applyRecipeEdit((prev) => updateAssetMetaOnRecipe(prev, assetId, meta), {
+                    continuous: true,
+                  });
+                }}
+                onChangeRigType={(rigType) => {
+                  if (draftRef.current.recipe.rigType === rigType) return;
+                  applyRecipeEdit((prev) => ({ ...cloneOutfitRecipe(prev), rigType }));
+                }}
+                onChangeBodyColors={(patch: Partial<OutfitBodyColors>) => {
+                  applyRecipeEdit(
+                    (prev) => ({
+                      ...cloneOutfitRecipe(prev),
+                      bodyColors: { ...prev.bodyColors, ...patch },
+                    }),
+                    { continuous: true }
+                  );
+                }}
+                onChangeScales={(patch: Partial<OutfitScales>) => {
+                  applyRecipeEdit(
+                    (prev) => ({
+                      ...cloneOutfitRecipe(prev),
+                      scales: { ...prev.scales, ...patch },
+                    }),
+                    { continuous: true }
+                  );
+                }}
+              />
+            )}
+          </div>
+        </section>
       </div>
+
+      {/* Shared Catalog / Bundle / Worn Item Detail Modal */}
+      <ItemDetailModal
+        target={inspectTarget}
+        equippedAssetIds={equippedAssetIds}
+        authNonce={authNonce}
+        onClose={() => setInspectTarget(null)}
+        onTryAsset={handleToggleAsset}
+        onTryBundleAll={handleToggleBundleAll}
+        onMoreFromCreator={handleMoreFromCreator}
+        onRequireAuth={() => setAccountOpen(true)}
+      />
     </main>
   );
 }

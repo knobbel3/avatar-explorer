@@ -425,7 +425,7 @@ export function QuickLookModal({
                   type="button"
                   className={`pill-btn ${namingTarget?.kind === "current" ? "active" : ""}`}
                   disabled={snapshottingCurrent}
-                  title="Copy this avatar into your Library as a standalone outfit"
+                  title="Copy this avatar into Saved Outfits as a standalone outfit"
                   onClick={() => {
                     if (namingTarget?.kind === "current") {
                       setNamingTarget(null);
@@ -473,7 +473,7 @@ export function QuickLookModal({
                       actionLabel: "View",
                       onAction: (o) => {
                         onClose();
-                        router.push(`/library?tab=outfits&inspectOutfit=${o.id}`);
+                        router.push(`/creator?tab=outfits&inspectOutfit=${o.id}`);
                       },
                     });
                     if (saved) setNamingTarget(null);
@@ -565,14 +565,14 @@ export function QuickLookModal({
               <button
                 type="button"
                 className="pill-btn"
-                title="Load this avatar into Outfit Creator to remix or edit"
+                title="Open this avatar in Creator to customize or remix"
                 onClick={() => {
                   onClose();
-                  router.push(`/outfits?importUser=${user.id}`);
+                  router.push(`/creator?importUser=${user.id}`);
                 }}
               >
                 <Sparkles size={13} color="var(--accent-hover)" />
-                <span>Edit in Outfits</span>
+                <span>Open in Creator</span>
               </button>
 
               <a
@@ -688,7 +688,7 @@ export function QuickLookModal({
                 <button
                   type="button"
                   className="chip-btn"
-                  title="Save all wearable items to your Accessories library"
+                  title="Save all wearable items to Saved Items in Creator"
                   onClick={() => {
                     const wearables = details.wornItems.filter(
                       (i) => !/(?:Animation|Emote)$/i.test(i.assetType)
@@ -707,10 +707,10 @@ export function QuickLookModal({
                         catalogUrl: i.catalogUrl,
                       })),
                       {
-                        actionLabel: "Open Accessories",
+                        actionLabel: "Open Saved Items",
                         onAction: () => {
                           onClose();
-                          router.push("/library?tab=accessories");
+                          router.push("/creator?tab=saved");
                         },
                       }
                     );
@@ -771,10 +771,10 @@ export function QuickLookModal({
                           <button
                             type="button"
                             className="icon-btn worn-action-btn"
-                            title="Try on in Outfit Creator"
+                            title="Try on in Creator"
                             onClick={() => {
                               onClose();
-                              router.push(`/outfits?addAsset=${item.id}`);
+                              router.push(`/creator?addAsset=${item.id}`);
                             }}
                           >
                             <Sparkles size={13} />
@@ -783,7 +783,7 @@ export function QuickLookModal({
                           <button
                             type="button"
                             className={`icon-btn worn-action-btn ${inWardrobe ? "active" : ""}`}
-                            title={inWardrobe ? "Saved in Accessories (click to remove)" : "Save to Accessories"}
+                            title={inWardrobe ? "Saved in Creator (click to remove)" : "Save to Saved Items"}
                             onClick={() => {
                               toggleWardrobeItem(
                                 {
@@ -802,7 +802,7 @@ export function QuickLookModal({
                                   onAction: (saved) => {
                                     onClose();
                                     router.push(
-                                      `/library?tab=accessories&tagItem=${encodeURIComponent(saved.key)}`
+                                      `/creator?tab=saved&tagItem=${encodeURIComponent(saved.key)}`
                                     );
                                   },
                                 }
@@ -888,21 +888,21 @@ export function QuickLookModal({
                               <button
                                 type="button"
                                 className="chip-btn"
-                                title="Open this outfit in Outfit Creator"
+                                title="Open this outfit in Creator"
                                 onClick={() => {
                                   onClose();
-                                  router.push(`/outfits?importRobloxOutfit=${outfit.id}`);
+                                  router.push(`/creator?importRobloxOutfit=${outfit.id}`);
                                 }}
                               >
                                 <Sparkles size={11} />
-                                <span>Edit</span>
+                                <span>Open</span>
                               </button>
 
                               <button
                                 type="button"
                                 className={`chip-btn ${isNamingThis ? "active" : ""}`}
                                 disabled={busy}
-                                title="Copy this outfit into your Library"
+                                title="Copy this outfit into Saved Outfits"
                                 onClick={() => {
                                   if (isNamingThis) {
                                     setNamingTarget(null);
@@ -937,7 +937,7 @@ export function QuickLookModal({
                                       actionLabel: "View",
                                       onAction: (o) => {
                                         onClose();
-                                        router.push(`/library?tab=outfits&inspectOutfit=${o.id}`);
+                                        router.push(`/creator?tab=outfits&inspectOutfit=${o.id}`);
                                       },
                                     });
                                     if (saved) setNamingTarget(null);
