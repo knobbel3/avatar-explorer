@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { OutfitBodyColors } from "@/lib/types";
+import { cacheSuccessfulLoad } from "./cached-load";
 import { DEFAULT_CLASSIC_FACE_ID, type FallbackBoxLayout } from "./canonical-rigs";
 import type { CompositeSlot } from "./types";
 
@@ -11,19 +12,23 @@ export interface CompositeAvatarTextures {
   rightLegTexture: THREE.CanvasTexture;
   headTexture: THREE.CanvasTexture;
   r6FullAtlasTexture: THREE.CanvasTexture | null;
+  clothingOverlays: Partial<Record<Exclude<CompositeSlot, "head">, THREE.CanvasTexture>>;
   dispose(): void;
 }
 
-const imageCache = new Map<number, Promise<HTMLImageElement | null>>();
+const imageCache = new Map<string, Promise<HTMLImageElement | null>>();
 
-export function loadAssetImage(assetId: number): Promise<HTMLImageElement | null> {
-  const existing = imageCache.get(assetId);
-  if (existing) return existing;
-
-  const promise = (async (): Promise<HTMLImageElement | null> => {
+export function loadAssetImage(
+  assetId: number,
+  cacheScope = "default"
+): Promise<HTMLImageElement | null> {
+  return cacheSuccessfulLoad(imageCache, `${cacheScope}:${assetId}`, async () => {
     try {
       const res = await fetch(`/api/roblox-asset/${assetId}`);
-      if (!res.ok) return null;
+      if (!res.ok) {
+        console.warn(`[Local 3D] Unable to load image ${assetId} (HTTP ${res.status})`);
+        return null;
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       return await new Promise<HTMLImageElement | null>((resolve) => {
@@ -34,17 +39,16 @@ export function loadAssetImage(assetId: number): Promise<HTMLImageElement | null
         };
         img.onerror = () => {
           URL.revokeObjectURL(url);
+          console.warn(`[Local 3D] Unable to decode image ${assetId}`);
           resolve(null);
         };
         img.src = url;
       });
-    } catch {
+    } catch (error) {
+      console.warn(`[Local 3D] Unable to load image ${assetId}`, error);
       return null;
     }
-  })();
-
-  imageCache.set(assetId, promise);
-  return promise;
+  });
 }
 
 function drawRegion(
@@ -126,15 +130,15 @@ function drawRegionRot90CCW(
 function makeCanvasTexture(canvas: HTMLCanvasElement): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.NoColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.flipY = true;
   tex.needsUpdate = true;
   return tex;
 }
 
 /**
- * Exact 1024x512 6-layer R6 Full Atlas compositor matching Studio 0x14834b1f0:
+ * Approximate 1024x512 6-layer R6 Full Atlas compositor:
  *   1. Limb BodyColors (Torso / RightArm / LeftArm / RightLeg / LeftLeg)
  *   2. CharacterMesh.BaseTextureId
  *   3. Pants (Torso + RightLeg + LeftLeg)
@@ -305,8 +309,9 @@ function buildR6FullAtlasCanvas(params: {
 
 /**
  * Composites Roblox classic clothing (Shirt, Pants, TShirt) and Face decal
- * onto exact Studio-parity R6 (1024x512 Full Atlas) and R15 (388x272 Torso +
- * 264x284 Limb + 256x256 Head) CanvasTextures.
+ * onto R6 (1024x512 Full Atlas) and R15 (388x272 Torso +
+ * 264x284 Limb + 256x256 Head) CanvasTextures. Projection onto custom meshes
+ * and joint caps remains approximate.
  */
 export async function buildCompositeAvatarTextures(params: {
   bodyColors: OutfitBodyColors;
@@ -318,30 +323,31 @@ export async function buildCompositeAvatarTextures(params: {
   skipDefaultFace?: boolean;
   characterMeshBaseTextureIds?: number[];
   characterMeshOverlayTextureIds?: number[];
+  includeClothingOverlays?: boolean;
+  cacheScope?: string;
+  onImageLoadFailure?: (assetId: number) => void;
 }): Promise<CompositeAvatarTextures> {
   const uniqueBaseIds = Array.from(new Set(params.characterMeshBaseTextureIds ?? []));
   const uniqueOverlayIds = Array.from(new Set(params.characterMeshOverlayTextureIds ?? []));
   const effectiveFaceId =
     params.faceTextureId ?? (!params.skipDefaultFace ? DEFAULT_CLASSIC_FACE_ID : null);
+  const loadImage = async (id: number) => {
+    const image = await loadAssetImage(id, params.cacheScope);
+    if (!image) params.onImageLoadFailure?.(id);
+    return image;
+  };
 
   const [shirtImg, pantsImg, tshirtImg, faceImg, baseTexImgs, overlayTexImgs] = await Promise.all([
-    params.shirtTextureId ? loadAssetImage(params.shirtTextureId) : Promise.resolve(null),
-    params.pantsTextureId ? loadAssetImage(params.pantsTextureId) : Promise.resolve(null),
-    params.tshirtTextureId ? loadAssetImage(params.tshirtTextureId) : Promise.resolve(null),
-    effectiveFaceId ? loadAssetImage(effectiveFaceId) : Promise.resolve(null),
-    Promise.all(uniqueBaseIds.map((id) => loadAssetImage(id))),
-    Promise.all(uniqueOverlayIds.map((id) => loadAssetImage(id))),
+    params.shirtTextureId ? loadImage(params.shirtTextureId) : Promise.resolve(null),
+    params.pantsTextureId ? loadImage(params.pantsTextureId) : Promise.resolve(null),
+    params.tshirtTextureId ? loadImage(params.tshirtTextureId) : Promise.resolve(null),
+    effectiveFaceId ? loadImage(effectiveFaceId) : Promise.resolve(null),
+    Promise.all(uniqueBaseIds.map(loadImage)),
+    Promise.all(uniqueOverlayIds.map(loadImage)),
   ]);
 
   // 1. R15 Torso Composite (388x272) matching R15CompositTorsoBase.mesh exact islands
-  const torsoCanvas = document.createElement("canvas");
-  torsoCanvas.width = 388;
-  torsoCanvas.height = 272;
-  const tctx = torsoCanvas.getContext("2d")!;
-  tctx.fillStyle = params.bodyColors.torso || "#A3A2A5";
-  tctx.fillRect(0, 0, 388, 272);
-
-  const layerR15Torso = (img: HTMLImageElement | null) => {
+  const layerR15Torso = (tctx: CanvasRenderingContext2D, img: HTMLImageElement | null) => {
     if (!img) return;
     // Top cap (2, 10, 128, 64), Front (2, 74, 128, 128), Bottom cap (2, 202, 128, 64)
     drawRegion(tctx, img, 231, 8, 128, 64, 2, 10, 128, 64);
@@ -367,16 +373,26 @@ export async function buildCompositeAvatarTextures(params: {
     drawRegion(tctx, img, 231, 168, 128, 4, 132, 204, 68, 36);
   };
 
-  layerR15Torso(pantsImg);
-  layerR15Torso(shirtImg);
-
-  if (tshirtImg && tshirtImg.naturalWidth > 0) {
-    tctx.drawImage(tshirtImg, 0, 0, tshirtImg.naturalWidth, tshirtImg.naturalHeight, 2, 74, 128, 128);
-  }
+  const buildR15TorsoCanvas = (baseHex: string | null): HTMLCanvasElement => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 388;
+    canvas.height = 272;
+    const ctx = canvas.getContext("2d")!;
+    if (baseHex !== null) {
+      ctx.fillStyle = baseHex || "#A3A2A5";
+      ctx.fillRect(0, 0, 388, 272);
+    }
+    layerR15Torso(ctx, pantsImg);
+    layerR15Torso(ctx, shirtImg);
+    if (tshirtImg && tshirtImg.naturalWidth > 0) {
+      ctx.drawImage(tshirtImg, 0, 0, tshirtImg.naturalWidth, tshirtImg.naturalHeight, 2, 74, 128, 128);
+    }
+    return canvas;
+  };
 
   // 2. R15 Limb Composite (264x284) matching R15CompositLeftArmBase / R15CompositRightArmBase
   const buildR15LimbCanvas = (
-    baseHex: string,
+    baseHex: string | null,
     img: HTMLImageElement | null,
     side: "right" | "left"
   ): HTMLCanvasElement => {
@@ -384,8 +400,10 @@ export async function buildCompositeAvatarTextures(params: {
     c.width = 264;
     c.height = 284;
     const ctx = c.getContext("2d")!;
-    ctx.fillStyle = baseHex || "#A3A2A5";
-    ctx.fillRect(0, 0, 264, 284);
+    if (baseHex !== null) {
+      ctx.fillStyle = baseHex || "#A3A2A5";
+      ctx.fillRect(0, 0, 264, 284);
+    }
 
     if (img) {
       const capX = side === "left" ? 308 : 217;
@@ -421,13 +439,13 @@ export async function buildCompositeAvatarTextures(params: {
         drawRegion(ctx, img, sides[i], 481, 64, 2, 2 + i * 64, 234, 64, 2);
       }
       drawRegion(ctx, img, sides[0], 467, 2, 16, 0, 218, 2, 16);
-      drawRegion(ctx, img, sides[2], 529, 2, 16, 194, 218, 2, 16);
+      drawRegion(ctx, img, sides[2] + 62, 467, 2, 16, 194, 218, 2, 16);
 
       drawRegion(ctx, img, sides[3], 467, 64, 2, 2, 236, 64, 2);
       drawRegion(ctx, img, sides[3], 467, 64, 16, 2, 238, 64, 16);
       drawRegion(ctx, img, sides[3], 481, 64, 2, 2, 254, 64, 2);
       drawRegion(ctx, img, sides[3], 467, 2, 16, 0, 238, 2, 16);
-      drawRegion(ctx, img, sides[3], 529, 2, 16, 66, 238, 2, 16);
+      drawRegion(ctx, img, sides[3] + 62, 467, 2, 16, 66, 238, 2, 16);
 
       // Bottom Hand / Foot sole (198, 218, 64, 64) + 2px pad
       drawRegion(ctx, img, capX, 485, 64, 64, 196, 216, 68, 68);
@@ -478,7 +496,7 @@ export async function buildCompositeAvatarTextures(params: {
       )
     : null;
 
-  const torsoTexture = makeCanvasTexture(torsoCanvas);
+  const torsoTexture = makeCanvasTexture(buildR15TorsoCanvas(params.bodyColors.torso));
   const leftArmTexture = makeCanvasTexture(
     buildR15LimbCanvas(params.bodyColors.leftArm, shirtImg, "left")
   );
@@ -492,6 +510,20 @@ export async function buildCompositeAvatarTextures(params: {
     buildR15LimbCanvas(params.bodyColors.rightLeg, pantsImg, "right")
   );
   const headTexture = makeCanvasTexture(headCanvas);
+  const clothingOverlays: CompositeAvatarTextures["clothingOverlays"] = {};
+  if (params.includeClothingOverlays) {
+    if (shirtImg || pantsImg || tshirtImg) {
+      clothingOverlays.torso = makeCanvasTexture(buildR15TorsoCanvas(null));
+    }
+    if (shirtImg) {
+      clothingOverlays.leftArm = makeCanvasTexture(buildR15LimbCanvas(null, shirtImg, "left"));
+      clothingOverlays.rightArm = makeCanvasTexture(buildR15LimbCanvas(null, shirtImg, "right"));
+    }
+    if (pantsImg) {
+      clothingOverlays.leftLeg = makeCanvasTexture(buildR15LimbCanvas(null, pantsImg, "left"));
+      clothingOverlays.rightLeg = makeCanvasTexture(buildR15LimbCanvas(null, pantsImg, "right"));
+    }
+  }
 
   return {
     torsoTexture,
@@ -501,6 +533,7 @@ export async function buildCompositeAvatarTextures(params: {
     rightLegTexture,
     headTexture,
     r6FullAtlasTexture,
+    clothingOverlays,
     dispose() {
       torsoTexture.dispose();
       leftArmTexture.dispose();
@@ -509,6 +542,7 @@ export async function buildCompositeAvatarTextures(params: {
       rightLegTexture.dispose();
       headTexture.dispose();
       r6FullAtlasTexture?.dispose();
+      Object.values(clothingOverlays).forEach((texture) => texture.dispose());
     },
   };
 }

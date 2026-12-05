@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Info,
+  Play,
   RefreshCw,
   RotateCcw,
   Shirt,
@@ -17,15 +18,20 @@ import {
   X,
 } from "lucide-react";
 import { useStudio } from "@/components/StudioProvider";
+import { formatCatalogPriceLabel } from "@/lib/catalog-taxonomy";
 import {
   computeRecipeCostSummary,
   DEFAULT_OUTFIT_SCALES,
+  getAnimationAssetType,
   isAnimationAsset,
+  isEmoteAsset,
   isWearableAsset,
+  MAX_EMOTE_SLOTS,
   ROBLOX_CLASSIC_SWATCHES,
   ROBLOX_SKIN_SWATCHES,
 } from "@/lib/outfit-utils";
 import type {
+  OutfitAssetEntry,
   OutfitBodyColors,
   OutfitItemAdjustment,
   OutfitRecipe,
@@ -60,6 +66,15 @@ const SCALE_SLIDERS: Array<{
   { key: "bodyType", label: "Body Type", min: 0.0, max: 1.0, step: 0.01 },
 ];
 
+function animationPriceLabel(cached: OutfitAssetEntry["cached"]): string {
+  const bundle = (cached?.isOffSale || cached?.price == null) ? cached?.bundle : null;
+  const price = formatCatalogPriceLabel({
+    price: bundle ? bundle.price : cached?.price ?? null,
+    isOffSale: bundle ? bundle.isOffSale : cached?.isOffSale ?? null,
+  });
+  return bundle ? `Pack · ${price}` : `Price · ${price}`;
+}
+
 interface OutfitInspectorPaneProps {
   mode: InspectorPaneTab;
   recipe: OutfitRecipe;
@@ -71,6 +86,9 @@ interface OutfitInspectorPaneProps {
   onRefreshPrices?: () => void;
   onToggleHideAsset: (assetId: number) => void;
   onRemoveAsset: (assetId: number) => void;
+  onRemoveAnimation: (index: number) => void;
+  onRemoveEmote: (index: number) => void;
+  onPreviewAnimation?: (assetId: number, label: string, assetType: string) => void;
   onClearWearables: () => void;
   onUpdateAssetMeta: (assetId: number, meta: OutfitItemAdjustment | undefined) => void;
   onChangeRigType: (rigType: "R6" | "R15") => void;
@@ -89,6 +107,9 @@ export function OutfitInspectorPane({
   onRefreshPrices,
   onToggleHideAsset,
   onRemoveAsset,
+  onRemoveAnimation,
+  onRemoveEmote,
+  onPreviewAnimation,
   onClearWearables,
   onUpdateAssetMeta,
   onChangeRigType,
@@ -109,7 +130,9 @@ export function OutfitInspectorPane({
   }, [selectedAssetId]);
 
   const wearables = recipe.items.filter(isWearableAsset);
-  const animations = recipe.items.filter(isAnimationAsset);
+  const animations = recipe.items.flatMap((entry, index) =>
+    isAnimationAsset(entry) ? [{ entry, index }] : []
+  );
   const emotes = recipe.emotes || [];
   const cost = computeRecipeCostSummary(recipe);
 
@@ -139,8 +162,14 @@ export function OutfitInspectorPane({
         {mode === "wearing" && (
           <div className="oc-section-col">
             <div className="oc-wearing-summary">
-              <div className="oc-cost-summary">
-                <strong>R$ {cost.totalRobux.toLocaleString()}</strong>
+              <div
+                className="oc-cost-summary"
+                title="Known wearable prices only; animation packs, emotes, and unavailable prices are excluded."
+              >
+                <span>Wearables priced total</span>
+                <strong>
+                  {cost.pricedCount > 0 ? `R$ ${cost.totalRobux.toLocaleString()}` : "—"}
+                </strong>
                 {cost.bundles.length > 0 && (
                   <span>
                     · {cost.bundles.length} {cost.bundles.length === 1 ? "bundle" : "bundles"}
@@ -447,36 +476,119 @@ export function OutfitInspectorPane({
                 <button
                   type="button"
                   className="worn-accordion-btn"
+                  aria-expanded={animationsOpen}
                   onClick={() => setAnimationsOpen((v) => !v)}
                 >
                   <span>
-                    Animations &amp; Pose ({animations.length}
-                    {emotes.length > 0 ? ` + ${emotes.length}` : ""})
+                    Animations &amp; Emotes ({animations.length} animations · {emotes.length} emotes)
                   </span>
                   {animationsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                 </button>
 
                 {animationsOpen && (
                   <div className="oc-wearing-list">
-                    {animations.map((entry) => (
-                      <div key={entry.assetId} className="oc-wearing-row">
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div className="oc-wearing-name">
-                            {entry.cached?.name || `Asset ${entry.assetId}`}
+                    {animations.map(({ entry, index }) => {
+                      const name = entry.cached?.name || `Asset ${entry.assetId}`;
+                      const type = getAnimationAssetType(entry);
+                      return (
+                        <div key={`${index}-${entry.assetId}`} className="oc-wearing-row">
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="oc-wearing-name" title={name}>{name}</div>
+                            <div className="oc-wearing-sub">
+                              {type}
+                              {isEmoteAsset(entry) ? " · Unassigned legacy emote" : ""}
+                              {" · "}{animationPriceLabel(entry.cached)}
+                            </div>
                           </div>
-                          <div className="oc-wearing-sub">{entry.assetType}</div>
+                          {onPreviewAnimation && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 24, height: 24 }}
+                              aria-label={`Preview ${name}, ${type}`}
+                              title="Preview animation"
+                              onClick={() => onPreviewAnimation(entry.assetId, name, type)}
+                            >
+                              <Play size={11} />
+                            </button>
+                          )}
+                          {onInspectItem && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 24, height: 24 }}
+                              aria-label={`View details for ${name}`}
+                              title="View item details"
+                              onClick={() => onInspectItem({ id: entry.assetId, itemType: "Asset" })}
+                            >
+                              <Info size={11} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            aria-label={`Remove animation ${name}`}
+                            title="Remove animation"
+                            onClick={() => onRemoveAnimation(index)}
+                          >
+                            <X size={11} />
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          style={{ width: 24, height: 24 }}
-                          title="Remove animation"
-                          onClick={() => onRemoveAsset(entry.assetId)}
-                        >
-                          <X size={11} />
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
+                    {emotes.map((emote, index) => {
+                      const name = emote.assetName || emote.cached?.name || `Emote ${emote.assetId}`;
+                      const inRange =
+                        Number.isInteger(emote.position) &&
+                        emote.position >= 1 &&
+                        emote.position <= MAX_EMOTE_SLOTS;
+                      return (
+                        <div key={`${index}-${emote.assetId}-${emote.position}`} className="oc-wearing-row">
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="oc-wearing-name" title={name}>{name}</div>
+                            <div className="oc-wearing-sub">
+                              {inRange ? `Emote · Slot ${emote.position}` : `Emote · Imported slot ${emote.position}`}
+                              {" · "}{animationPriceLabel(emote.cached)}
+                            </div>
+                          </div>
+                          {onPreviewAnimation && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 24, height: 24 }}
+                              aria-label={`Preview emote ${name}, slot ${emote.position}`}
+                              title="Preview emote"
+                              onClick={() => onPreviewAnimation(emote.assetId, name, "EmoteAnimation")}
+                            >
+                              <Play size={11} />
+                            </button>
+                          )}
+                          {onInspectItem && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 24, height: 24 }}
+                              aria-label={`View details for ${name}`}
+                              title="View item details"
+                              onClick={() => onInspectItem({ id: emote.assetId, itemType: "Asset" })}
+                            >
+                              <Info size={11} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            aria-label={`Remove emote ${name}, slot ${emote.position}`}
+                            title="Remove emote"
+                            onClick={() => onRemoveEmote(index)}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

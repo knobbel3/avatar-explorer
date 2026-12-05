@@ -1,6 +1,18 @@
 import * as THREE from "three";
 import type { OutfitAssetEntry, OutfitRecipe } from "@/lib/types";
 import {
+  BodyAnimationParseError,
+  bodyPoseKey,
+  isAnimationCurveClass,
+  parseBodyAnimation,
+  referenceBodyPose,
+  type BodyAnimation,
+  type BodyAnimationFailureReason,
+  type BodyAnimationLoadResult,
+  type BodyMotion,
+} from "./body-animation";
+import { cacheSuccessfulLoad } from "./cached-load";
+import {
   collectPartAttachments,
   slotBodyColor,
   VirtualCharacterModel,
@@ -30,9 +42,10 @@ import {
   getPropCFrame,
   getPropColor3,
   getPropNumber,
+  getPropString,
   getPropVec3,
   identityCFrame,
-  type ComposedAvatarResult,
+  type AnimatableComposedAvatarResult,
   type RbxCFrame,
   type RbxColor3,
   type RbxInstance,
@@ -45,84 +58,183 @@ import {
 
 export type AssetModelFormat = "avatar_meshpart_head" | "avatar_meshpart_accessory";
 
-const assetBytesCache = new Map<string, Promise<Uint8Array | null>>();
-const assetModelCache = new Map<string, Promise<RbxInstance[] | null>>();
-const meshGeomCache = new Map<number, Promise<THREE.BufferGeometry | null>>();
+type AssetLoadResult<T> =
+  | { ok: true; value: T }
+  | {
+      ok: false;
+      reason: BodyAnimationFailureReason;
+      message: string;
+      failedAssetId: number;
+    };
 
-function fetchAssetBytes(
-  assetId: number,
-  format?: AssetModelFormat
-): Promise<Uint8Array | null> {
-  const key = `${assetId}:${format || "source"}`;
-  const cached = assetBytesCache.get(key);
+type ResolvedBodyAnimation = Extract<BodyAnimationLoadResult, { status: "ready" | "partial" }> & {
+  thumbnailKeyframe?: number;
+};
+
+const assetBytesCache = new Map<string, Promise<AssetLoadResult<Uint8Array>>>();
+const assetModelCache = new Map<string, Promise<AssetLoadResult<RbxInstance[]>>>();
+const meshGeomCache = new Map<string, Promise<THREE.BufferGeometry | null>>();
+const bodyAnimationCache = new Map<string, ResolvedBodyAnimation>();
+
+function cacheSuccessfulResult<K, V>(
+  cache: Map<K, Promise<AssetLoadResult<V>>>,
+  key: K,
+  load: () => Promise<AssetLoadResult<V>>
+): Promise<AssetLoadResult<V>> {
+  const cached = cache.get(key);
   if (cached) return cached;
+  const entry = Promise.resolve().then(load).then(
+    (result) => {
+      if (!result.ok && cache.get(key) === entry) cache.delete(key);
+      return result;
+    },
+    (error: unknown) => {
+      if (cache.get(key) === entry) cache.delete(key);
+      throw error;
+    }
+  );
+  cache.set(key, entry);
+  return entry;
+}
 
-  const p = (async () => {
+function fetchAssetBytesResult(
+  assetId: number,
+  format?: AssetModelFormat,
+  cacheScope = "default"
+): Promise<AssetLoadResult<Uint8Array>> {
+  const assetLabel = `${assetId}:${format || "source"}`;
+  const key = `${cacheScope}:${assetLabel}`;
+  return cacheSuccessfulResult(assetBytesCache, key, async () => {
     try {
       const url = format
         ? `/api/roblox-asset/${assetId}?format=${encodeURIComponent(format)}`
         : `/api/roblox-asset/${assetId}`;
       const res = await fetch(url);
-      if (!res.ok) return null;
-      return new Uint8Array(await res.arrayBuffer());
+      if (!res.ok) {
+        const reason: BodyAnimationFailureReason =
+          res.status === 401 || res.status === 403 ? "denied"
+            : res.status === 404 || res.status === 410 ? "missing"
+              : res.status === 413 ? "limit"
+                : "unavailable";
+        return {
+          ok: false,
+          reason,
+          message: `Asset ${assetId} ${reason === "denied" ? "access was denied" : "could not be loaded"} (HTTP ${res.status}).`,
+          failedAssetId: assetId,
+        };
+      }
+      return { ok: true, value: new Uint8Array(await res.arrayBuffer()) };
     } catch {
+      return {
+        ok: false,
+        reason: "unavailable",
+        message: `Asset ${assetId} could not be loaded due to a network error.`,
+        failedAssetId: assetId,
+      };
+    }
+  });
+}
+
+async function fetchAssetBytes(
+  assetId: number,
+  format?: AssetModelFormat,
+  cacheScope = "default"
+): Promise<Uint8Array | null> {
+  const result = await fetchAssetBytesResult(assetId, format, cacheScope);
+  if (result.ok) return result.value;
+  console.warn(`[Local 3D] ${result.message}`);
+  return null;
+}
+
+function fetchAssetModelResult(
+  assetId: number,
+  format?: AssetModelFormat,
+  cacheScope = "default"
+): Promise<AssetLoadResult<RbxInstance[]>> {
+  const assetLabel = `${assetId}:${format || "source"}`;
+  const key = `${cacheScope}:${assetLabel}`;
+  return cacheSuccessfulResult(assetModelCache, key, async () => {
+    const bytes = await fetchAssetBytesResult(assetId, format, cacheScope);
+    if (!bytes.ok) return bytes;
+    try {
+      const parsed = parseRobloxModel(bytes.value);
+      if (parsed.length > 0) return { ok: true, value: parsed };
+      assetBytesCache.delete(key);
+      return {
+        ok: false,
+        reason: "malformed",
+        message: `Asset ${assetId} contains no model instances.`,
+        failedAssetId: assetId,
+      };
+    } catch (error) {
+      assetBytesCache.delete(key);
+      const unsupported = error instanceof Error && /unrecognized roblox model format/i.test(error.message);
+      return {
+        ok: false,
+        reason: unsupported ? "unsupported" : "malformed",
+        message: unsupported
+          ? `Asset ${assetId} has an unsupported model format.`
+          : `Asset ${assetId} contains a malformed Roblox model.`,
+        failedAssetId: assetId,
+      };
+    }
+  });
+}
+
+async function fetchAssetModel(
+  assetId: number,
+  format?: AssetModelFormat,
+  cacheScope = "default"
+): Promise<RbxInstance[] | null> {
+  const result = await fetchAssetModelResult(assetId, format, cacheScope);
+  if (result.ok) return result.value;
+  console.warn(`[Local 3D] ${result.message}`);
+  return null;
+}
+
+function waitForAsset<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  throwIfAborted(signal);
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener("abort", onAbort);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+async function fetchMeshGeometryClone(
+  meshId: number,
+  cacheScope = "default"
+): Promise<THREE.BufferGeometry | null> {
+  const master = await cacheSuccessfulLoad(meshGeomCache, `${cacheScope}:${meshId}`, async () => {
+    const bytes = await fetchAssetBytes(meshId, undefined, cacheScope);
+    if (!bytes) return null;
+    try {
+      const parsed = await parseRobloxMesh(bytes);
+      return parsed.geometry;
+    } catch (error) {
+      assetBytesCache.delete(`${cacheScope}:${meshId}:source`);
+      console.warn(`[Local 3D] Unable to parse mesh ${meshId}`, error);
       return null;
     }
-  })();
-
-  assetBytesCache.set(key, p);
-  return p;
-}
-
-function fetchAssetModel(
-  assetId: number,
-  format?: AssetModelFormat
-): Promise<RbxInstance[] | null> {
-  const key = `${assetId}:${format || "source"}`;
-  const cached = assetModelCache.get(key);
-  if (cached) return cached;
-
-  const p = (async () => {
-    const bytes = await fetchAssetBytes(assetId, format);
-    if (bytes) {
-      try {
-        const parsed = parseRobloxModel(bytes);
-        if (parsed.length > 0) return parsed;
-      } catch {
-        // Fall through to default source format if formatted payload could not be parsed
-      }
-    }
-    if (format) {
-      return fetchAssetModel(assetId);
-    }
-    return null;
-  })();
-
-  assetModelCache.set(key, p);
-  return p;
-}
-
-async function fetchMeshGeometryClone(meshId: number): Promise<THREE.BufferGeometry | null> {
-  let cached = meshGeomCache.get(meshId);
-  if (!cached) {
-    cached = (async () => {
-      const bytes = await fetchAssetBytes(meshId);
-      if (!bytes) return null;
-      try {
-        const parsed = await parseRobloxMesh(bytes);
-        return parsed.geometry;
-      } catch {
-        return null;
-      }
-    })();
-    meshGeomCache.set(meshId, cached);
-  }
-  const master = await cached;
+  });
   return master ? master.clone() : null;
 }
 
-async function loadTextureInstance(assetId: number): Promise<THREE.Texture | null> {
-  const img = await loadAssetImage(assetId);
+async function loadTextureInstance(assetId: number, cacheScope = "default"): Promise<THREE.Texture | null> {
+  const img = await loadAssetImage(assetId, cacheScope);
   if (!img) return null;
   const tex = new THREE.Texture(img);
   tex.colorSpace = THREE.NoColorSpace;
@@ -165,8 +277,19 @@ function isAnimationEntry(entry: OutfitAssetEntry): boolean {
   return /(?:Animation|Emote)$/i.test(entry.assetType);
 }
 
+function isIdleEntry(entry: OutfitAssetEntry): boolean {
+  return entry.assetTypeId === 51 || compactType(entry.assetType) === "idleanimation";
+}
+
 function isGearEntry(entry: OutfitAssetEntry): boolean {
   return entry.assetTypeId === 19 || compactType(entry.assetType) === "gear";
+}
+
+function isMakeupEntry(entry: OutfitAssetEntry): boolean {
+  return (
+    (typeof entry.assetTypeId === "number" && [88, 89, 90].includes(entry.assetTypeId)) ||
+    ["facemakeup", "lipmakeup", "eyemakeup"].includes(compactType(entry.assetType))
+  );
 }
 
 function color3ToHex(c: RbxColor3): string {
@@ -206,6 +329,378 @@ function findFolderNamed(nodes: RbxInstance[], name: string): RbxInstance | null
     if (deep) return deep;
   }
   return null;
+}
+
+function animationThumbnailKeyframe(animation: RbxInstance | null): number | undefined {
+  const value = animation ? findChildByName(animation, "ThumbnailKeyframe") : null;
+  return value ? getPropNumber(value, 0, "Value") : undefined;
+}
+
+export interface LoadBodyAnimationOptions {
+  motion?: BodyMotion;
+  cacheScope?: string;
+  signal?: AbortSignal;
+}
+
+const MAX_ANIMATION_REFERENCES = 16;
+const MAX_ANIMATION_MODEL_NODES = 50_000;
+const MOTION_NAMES = new Set(["idle", "walk", "run", "jump", "fall", "climb", "swim", "emote", "pose"]);
+
+class AnimationResolutionError extends Error {
+  constructor(public readonly reason: BodyAnimationFailureReason, message: string) {
+    super(message);
+  }
+}
+
+function animationModelNodes(roots: RbxInstance[]): {
+  nodes: RbxInstance[];
+  parents: Map<RbxInstance, RbxInstance | null>;
+} {
+  const nodes: RbxInstance[] = [];
+  const parents = new Map<RbxInstance, RbxInstance | null>();
+  const stack = roots.slice().reverse().map((node) => ({ node, parent: null as RbxInstance | null }));
+  while (stack.length) {
+    const { node, parent } = stack.pop()!;
+    if (parents.has(node)) {
+      throw new AnimationResolutionError("cycle", "Animation model has a cyclic or shared instance hierarchy.");
+    }
+    parents.set(node, parent);
+    nodes.push(node);
+    if (nodes.length > MAX_ANIMATION_MODEL_NODES) {
+      throw new AnimationResolutionError("limit", "Animation model exceeds the instance limit.");
+    }
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      stack.push({ node: node.children[i], parent: node });
+    }
+  }
+  return { nodes, parents };
+}
+
+function topLevelSelection(
+  nodes: RbxInstance[],
+  parents: Map<RbxInstance, RbxInstance | null>
+): RbxInstance[] {
+  const selected = new Set(nodes);
+  return nodes.filter((node) => {
+    let parent = parents.get(node);
+    while (parent) {
+      if (selected.has(parent)) return false;
+      parent = parents.get(parent);
+    }
+    return true;
+  });
+}
+
+function rigFolderName(node: RbxInstance): "R6" | "R15" | null {
+  if (node.className !== "Folder") return null;
+  const name = compactType(node.name);
+  if (name === "r6" || name === "r6anim") return "R6";
+  if (name === "r15" || name === "r15anim") return "R15";
+  return null;
+}
+
+function motionFolderName(node: RbxInstance): string | null {
+  if (!["Folder", "StringValue", "Model", "Configuration"].includes(node.className)) return null;
+  const name = compactType(node.name).replace(/animation$/, "");
+  return MOTION_NAMES.has(name) ? name : null;
+}
+
+type AnimationCandidate =
+  | { kind: "sequence" | "wrapper" | "curve"; node: RbxInstance };
+
+function animationCandidates(roots: RbxInstance[]): AnimationCandidate[] {
+  const candidates: AnimationCandidate[] = [];
+  const stack = roots.slice().reverse();
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.className === "KeyframeSequence") {
+      candidates.push({ kind: "sequence", node });
+      continue;
+    }
+    if (isAnimationCurveClass(node.className)) {
+      candidates.push({ kind: "curve", node });
+      continue;
+    }
+    if (
+      node.className === "Animation" ||
+      "AnimationId" in node.properties ||
+      (compactType(node.name) === "animationid" && "Value" in node.properties)
+    ) {
+      candidates.push({ kind: "wrapper", node });
+      continue;
+    }
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+  }
+  return candidates;
+}
+
+function selectAnimationCandidate(
+  roots: RbxInstance[],
+  rigType: "R6" | "R15",
+  motion: BodyMotion | undefined,
+  purpose: "reference" | "playback"
+): { candidate: AnimationCandidate; extraCurves: boolean; variants: boolean } {
+  const model = animationModelNodes(roots);
+  const rigFolders = model.nodes.filter((node) => rigFolderName(node) !== null);
+  let selectedRoots = roots;
+  if (rigFolders.length) {
+    const matching = rigFolders.filter((node) => rigFolderName(node) === rigType);
+    if (!matching.length) {
+      throw new AnimationResolutionError("incompatible", `Animation does not contain a ${rigType} rig folder.`);
+    }
+    selectedRoots = topLevelSelection(matching, model.parents);
+  }
+
+  const rigNodes = animationModelNodes(selectedRoots);
+  const motionFolders = rigNodes.nodes.filter((node) => motionFolderName(node) !== null);
+  const desired = purpose === "reference" && motionFolders.some((node) => motionFolderName(node) === "pose")
+    ? "pose"
+    : motion;
+  if (desired) {
+    const matching = motionFolders.filter((node) => motionFolderName(node) === desired);
+    if (matching.length) {
+      selectedRoots = topLevelSelection(matching, rigNodes.parents);
+    } else if (motionFolders.length) {
+      throw new AnimationResolutionError(
+        "incompatible",
+        `Animation does not contain the selected ${desired} motion for ${rigType}.`
+      );
+    }
+  } else {
+    const names = new Set(motionFolders.map(motionFolderName));
+    if (names.size > 1) {
+      throw new AnimationResolutionError("unsupported", "Animation contains multiple motions; select a specific motion.");
+    }
+    if (motionFolders.length) selectedRoots = topLevelSelection(motionFolders, rigNodes.parents);
+  }
+
+  const candidates = animationCandidates(selectedRoots);
+  const supported = candidates.filter((candidate) => candidate.kind !== "curve");
+  if (!supported.length) {
+    throw new AnimationResolutionError(
+      "unsupported",
+      candidates.length
+        ? "Curve-based animation is unsupported."
+        : "Animation does not contain a KeyframeSequence or AnimationId wrapper."
+    );
+  }
+  if (supported.length === 1) {
+    return { candidate: supported[0], extraCurves: candidates.length > 1, variants: false };
+  }
+  if ((desired === "idle" || desired === "pose") && supported.every((candidate) => candidate.kind === "wrapper")) {
+    const best = supported.reduce((current, candidate) => {
+      const currentWeight = findChildByName(current.node, "Weight");
+      const candidateWeight = findChildByName(candidate.node, "Weight");
+      const a = currentWeight ? getPropNumber(currentWeight, 1, "Value") : 1;
+      const b = candidateWeight ? getPropNumber(candidateWeight, 1, "Value") : 1;
+      return b > a ? candidate : current;
+    });
+    return { candidate: best, extraCurves: candidates.length > supported.length, variants: true };
+  }
+  throw new AnimationResolutionError("unsupported", "Animation contains multiple ambiguous clips; no clip was substituted.");
+}
+
+function animationClipWarnings(animation: BodyAnimation, assetId: number, inPlace: boolean): string[] {
+  const warnings: string[] = [];
+  if (animation.unsupported.facial) {
+    warnings.push(`Facial NumberPose tracks are unsupported; only body poses are previewed (animation ${assetId}).`);
+  }
+  if (animation.unsupported.easing || animation.unsupported.weights) {
+    const reasons = [
+      animation.unsupported.easing ? "non-linear easing" : "",
+      animation.unsupported.weights ? "pose weights" : "",
+    ].filter(Boolean).join(" and ");
+    warnings.push(`Animation ${assetId} uses unsupported ${reasons}; affected body tracks are omitted.`);
+  }
+  if (animation.unsupported.curves) {
+    warnings.push(`Animation ${assetId} contains unsupported curve tracks; only supported body tracks are previewed.`);
+  }
+  if (animation.unsupported.poses) {
+    warnings.push(`Animation ${assetId} contains poses incompatible with the ${animation.rigType} rig; those poses are omitted.`);
+  }
+  const rootName = animation.rigType === "R15" ? "LowerTorso" : "Torso";
+  const rootTrack = animation.tracks.get(bodyPoseKey("HumanoidRootPart", rootName));
+  if (inPlace && rootTrack?.some(({ transform }) =>
+    Math.abs(transform.position.x) > 1e-8 || Math.abs(transform.position.z) > 1e-8
+  )) {
+    warnings.push(`Animation ${assetId} has horizontal root motion, which is held in place for preview.`);
+  }
+  return warnings;
+}
+
+async function resolveBodyAnimation(
+  assetId: number,
+  rigType: "R6" | "R15",
+  options: LoadBodyAnimationOptions & { purpose: "reference" | "playback"; inPlace: boolean }
+): Promise<BodyAnimationLoadResult & { thumbnailKeyframe?: number }> {
+  const { signal, motion, purpose, inPlace } = options;
+  const cacheScope = options.cacheScope ?? "default";
+  throwIfAborted(signal);
+  const consulted = new Map<number, Promise<AssetLoadResult<RbxInstance[]>>>();
+  const failure = (
+    reason: BodyAnimationFailureReason,
+    message: string,
+    failedAssetId?: number
+  ): BodyAnimationLoadResult => {
+    for (const [id, request] of consulted) {
+      const key = `${cacheScope}:${id}:source`;
+      if (assetModelCache.get(key) === request) {
+        assetModelCache.delete(key);
+        assetBytesCache.delete(key);
+      }
+    }
+    return { status: "error", assetId, reason, message, failedAssetId };
+  };
+  if (!Number.isSafeInteger(assetId) || assetId <= 0) {
+    return failure("malformed", "Animation asset ID must be a positive safe integer.");
+  }
+  if (rigType !== "R6" && rigType !== "R15") {
+    return failure("incompatible", "Animation rig must be R6 or R15.");
+  }
+  const cacheKey = `${cacheScope}:${assetId}:${rigType}:${motion ?? ""}:${purpose}:${inPlace}`;
+  const cached = bodyAnimationCache.get(cacheKey);
+  if (cached) return { ...cached, warnings: [...cached.warnings] };
+
+  const visited = new Set<number>();
+  let currentAssetId = assetId;
+  let thumbnailKeyframe: number | undefined;
+  let extraCurves = false;
+  let hasVariants = false;
+  for (let depth = 0; depth < MAX_ANIMATION_REFERENCES; depth++) {
+    throwIfAborted(signal);
+    if (visited.has(currentAssetId)) {
+      return failure("cycle", `Animation ${assetId} contains an AnimationId reference cycle at ${currentAssetId}.`, currentAssetId);
+    }
+    visited.add(currentAssetId);
+    const request = fetchAssetModelResult(currentAssetId, undefined, cacheScope);
+    consulted.set(currentAssetId, request);
+    const model = await waitForAsset(request, signal);
+    throwIfAborted(signal);
+    if (!model.ok) {
+      return failure(model.reason, `Animation ${assetId}: ${model.message}`, model.failedAssetId);
+    }
+
+    try {
+      const selected = selectAnimationCandidate(model.value, rigType, motion, purpose);
+      extraCurves ||= selected.extraCurves;
+      hasVariants ||= selected.variants;
+      if (selected.candidate.kind === "sequence") {
+        const animation = parseBodyAnimation(selected.candidate.node, rigType);
+        animation.unsupported.curves ||= extraCurves;
+        const warnings = animationClipWarnings(animation, assetId, inPlace);
+        if (hasVariants) {
+          warnings.push(`Animation ${assetId} has multiple idle variants; the highest-weight variant is previewed.`);
+        }
+        if (purpose === "playback" && (animation.duration <= 0 || animation.tracks.size === 0)) {
+          return failure(
+            "unsupported",
+            warnings.length
+              ? `Animation ${assetId} has no playable body tracks. ${warnings.join(" ")}`
+              : `Animation ${assetId} has no playable duration or body tracks.`,
+            currentAssetId
+          );
+        }
+        const result: ResolvedBodyAnimation = {
+          status: warnings.length ? "partial" : "ready",
+          assetId,
+          resolvedAssetId: currentAssetId,
+          animation,
+          warnings,
+          thumbnailKeyframe,
+        };
+        throwIfAborted(signal);
+        bodyAnimationCache.set(cacheKey, result);
+        return { ...result, warnings: [...warnings] };
+      }
+
+      const wrapper = selected.candidate.node;
+      thumbnailKeyframe ??= animationThumbnailKeyframe(wrapper);
+      const childId = findChildByName(wrapper, "AnimationId");
+      const referenceId =
+        getPropAssetId(wrapper, "AnimationId", "Animation", "Value") ??
+        (childId ? getPropAssetId(childId, "Value") : null);
+      if (!referenceId || !Number.isSafeInteger(referenceId)) {
+        const raw = getPropString(wrapper, "AnimationId", "Animation", "Value") ||
+          (childId ? getPropString(childId, "Value") : "");
+        return failure(
+          raw ? "unsupported" : "malformed",
+          raw
+            ? `Animation ${assetId} has an unsupported AnimationId reference.`
+            : `Animation ${assetId} has an empty or invalid AnimationId wrapper.`,
+          currentAssetId
+        );
+      }
+      if (visited.has(referenceId)) {
+        return failure("cycle", `Animation ${assetId} contains an AnimationId reference cycle at ${referenceId}.`, referenceId);
+      }
+      currentAssetId = referenceId;
+    } catch (error) {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (error instanceof AnimationResolutionError || error instanceof BodyAnimationParseError) {
+        return failure(error.reason, `Animation ${assetId}: ${error.message}`, currentAssetId);
+      }
+      return failure("malformed", `Animation ${assetId} contains a malformed clip.`, currentAssetId);
+    }
+  }
+  return failure("limit", `Animation ${assetId} exceeds the AnimationId reference limit.`, currentAssetId);
+}
+
+export function loadBodyAnimation(
+  assetId: number,
+  rigType: "R6" | "R15",
+  options: LoadBodyAnimationOptions = {}
+): Promise<BodyAnimationLoadResult> {
+  return resolveBodyAnimation(assetId, rigType, { ...options, purpose: "playback", inPlace: true });
+}
+
+async function resolveBodyAnimations(
+  rigType: "R6" | "R15",
+  idle: OutfitAssetEntry | null,
+  cacheScope: string,
+  signal?: AbortSignal
+): Promise<{
+  reference: BodyAnimation | null;
+  referenceKeyframe: number | undefined;
+  playback: BodyAnimation | null;
+  warnings: string[];
+}> {
+  const defaultReferenceId = rigType === "R15" ? 10921261056 : 180435571;
+  const defaultPlaybackId = rigType === "R15" ? 507766388 : 180435571;
+  const warnings: string[] = [];
+  const load = (id: number, purpose: "reference" | "playback", motion?: BodyMotion) =>
+    resolveBodyAnimation(id, rigType, { cacheScope, signal, purpose, motion, inPlace: false });
+  let [referenceResult, playbackResult] = await Promise.all([
+    load(idle?.assetId ?? defaultReferenceId, "reference", idle ? "idle" : undefined),
+    load(idle?.assetId ?? defaultPlaybackId, "playback", idle ? "idle" : undefined),
+  ]);
+  if (referenceResult.status === "error" && idle) {
+    warnings.push(`Could not load the equipped reference pose. ${referenceResult.message} Using the default reference pose.`);
+    referenceResult = await load(defaultReferenceId, "reference");
+  }
+  if (playbackResult.status === "error" && idle) {
+    warnings.push(`Could not load the equipped idle clip. ${playbackResult.message} Using the default idle clip.`);
+    playbackResult = await load(defaultPlaybackId, "playback");
+  }
+  let reference: BodyAnimation | null = null;
+  let playback: BodyAnimation | null = null;
+  let referenceKeyframe: number | undefined = 1;
+  if (referenceResult.status === "error") {
+    warnings.push("Reference pose could not be loaded; the unposed rig is shown.");
+  } else {
+    reference = referenceResult.animation;
+    referenceKeyframe = referenceResult.thumbnailKeyframe ?? 1;
+    warnings.push(...referenceResult.warnings);
+  }
+  if (playbackResult.status === "error") {
+    warnings.push("Idle animation could not be loaded.");
+  } else {
+    playback = playbackResult.animation;
+    warnings.push(...playbackResult.warnings);
+    if (playback.unsupportedInterpolation) {
+      warnings.push("Idle animation uses unsupported easing or weights; default playback is unavailable.");
+    }
+  }
+  return { reference, referenceKeyframe, playback, warnings };
 }
 
 /**
@@ -286,7 +781,13 @@ function extractSurfaceAppearance(inst: RbxInstance): VirtualSurfaceAppearance |
   const metalnessMapId = getPropAssetId(sa, "MetalnessMap", "MetalnessMapContent");
   const alphaModeToken = getPropNumber(sa, 0, "AlphaMode");
   const alphaMode: VirtualSurfaceAppearance["alphaMode"] =
-    alphaModeToken === 2 ? "tintmask" : alphaModeToken === 1 ? "transparent" : "overlay";
+    alphaModeToken === 3
+      ? "opaque"
+      : alphaModeToken === 2
+        ? "tintmask"
+        : alphaModeToken === 1
+          ? "transparent"
+          : "overlay";
   const color3 = getPropColor3(sa, "Color");
 
   return {
@@ -337,22 +838,33 @@ function readOriginalSize(inst: RbxInstance, fallback: RbxVec3): RbxVec3 {
 
 export async function composeOutfitAvatar(
   recipe: OutfitRecipe,
-  options?: { signal?: AbortSignal }
-): Promise<ComposedAvatarResult> {
+  options?: { signal?: AbortSignal; cacheScope?: string }
+): Promise<AnimatableComposedAvatarResult> {
   const signal = options?.signal;
+  const cacheScope = options?.cacheScope ?? "default";
   throwIfAborted(signal);
 
-  const disposables: Array<{ dispose(): void }> = [];
-  const track = (res: { dispose(): void }) => disposables.push(res);
-
-  const disposeAll = () => {
-    for (const d of disposables) {
-      try {
-        d.dispose();
-      } catch {
-        // ignore
-      }
+  const disposables = new Set<{ dispose(): void }>();
+  const tracked = new WeakSet<{ dispose(): void }>();
+  let disposed = false;
+  const dispose = (res: { dispose(): void }) => {
+    try {
+      res.dispose();
+    } catch (error) {
+      console.warn("[Local 3D] Unable to dispose a resource", error);
     }
+  };
+  const track = (res: { dispose(): void }) => {
+    if (tracked.has(res)) return;
+    tracked.add(res);
+    if (disposed) dispose(res);
+    else disposables.add(res);
+  };
+  const disposeAll = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const resource of disposables) dispose(resource);
+    disposables.clear();
   };
 
   try {
@@ -363,9 +875,18 @@ export async function composeOutfitAvatar(
     let faceItem: OutfitAssetEntry | null = null;
     const bodyPartItems: OutfitAssetEntry[] = [];
     const accessoryItems: OutfitAssetEntry[] = [];
+    const skippedAnimations: OutfitAssetEntry[] = [];
+    const skippedMakeup: OutfitAssetEntry[] = [];
 
     for (const entry of recipe.items) {
-      if (isAnimationEntry(entry)) continue;
+      if (isAnimationEntry(entry)) {
+        skippedAnimations.push(entry);
+        continue;
+      }
+      if (isMakeupEntry(entry)) {
+        skippedMakeup.push(entry);
+        continue;
+      }
       const t = compactType(entry.assetType);
       if (t === "shirt") shirtItem = entry;
       else if (t === "pants") pantsItem = entry;
@@ -376,19 +897,24 @@ export async function composeOutfitAvatar(
     }
 
     // 2. Fetch models in parallel for clothing, face, body parts, and accessories
+    const templateWarnings: string[] = [];
     const resolveTemplateId = async (
       entry: OutfitAssetEntry | null,
       propNames: string[]
     ): Promise<number | null> => {
       if (!entry) return null;
-      const model = await fetchAssetModel(entry.assetId);
-      if (!model) return null;
-      for (const rootInst of model) {
-        const id = getPropAssetId(rootInst, ...propNames);
+      const model = await fetchAssetModel(entry.assetId, undefined, cacheScope);
+      if (model) {
+        for (const rootInst of model) {
+          const id = getPropAssetId(rootInst, ...propNames);
+          if (id) return id;
+        }
+        const anyDecal = findDescendantsByClass(model, "Decal")[0] || model[0];
+        const id = getPropAssetId(anyDecal, ...propNames);
         if (id) return id;
       }
-      const anyDecal = findDescendantsByClass(model, "Decal")[0] || model[0];
-      return getPropAssetId(anyDecal, ...propNames);
+      templateWarnings.push(`Could not load ${entry.cached?.name || `${entry.assetType} ${entry.assetId}`}.`);
+      return null;
     };
 
     const [
@@ -398,6 +924,7 @@ export async function composeOutfitAvatar(
       faceTextureId,
       loadedBodyModels,
       loadedAccessoryModels,
+      bodyAnimations,
     ] = await Promise.all([
       resolveTemplateId(shirtItem, ["ShirtTemplate", "ShirtTemplateContent"]),
       resolveTemplateId(pantsItem, ["PantsTemplate", "PantsTemplateContent"]),
@@ -408,13 +935,15 @@ export async function composeOutfitAvatar(
           const t = compactType(e.assetType);
           const isHead = t === "head" || t === "dynamichead";
           if (isHead) {
-            const [model, sourceModel] = await Promise.all([
-              fetchAssetModel(e.assetId, "avatar_meshpart_head"),
-              fetchAssetModel(e.assetId),
-            ]);
-            return { entry: e, model, sourceModel };
+            const formatted = await fetchAssetModel(e.assetId, "avatar_meshpart_head", cacheScope);
+            const model = formatted ?? await fetchAssetModel(e.assetId, undefined, cacheScope);
+            return { entry: e, model, usedSourceFallback: !formatted && Boolean(model) };
           }
-          return { entry: e, model: await fetchAssetModel(e.assetId), sourceModel: null };
+          return {
+            entry: e,
+            model: await fetchAssetModel(e.assetId, undefined, cacheScope),
+            usedSourceFallback: false,
+          };
         })
       ),
       Promise.all(
@@ -422,8 +951,16 @@ export async function composeOutfitAvatar(
           const fmt: AssetModelFormat | undefined = isGearEntry(e)
             ? undefined
             : "avatar_meshpart_accessory";
-          return { entry: e, model: await fetchAssetModel(e.assetId, fmt) };
+          const formatted = fmt ? await fetchAssetModel(e.assetId, fmt, cacheScope) : null;
+          const model = formatted ?? await fetchAssetModel(e.assetId, undefined, cacheScope);
+          return { entry: e, model, usedSourceFallback: Boolean(fmt && !formatted && model) };
         })
+      ),
+      resolveBodyAnimations(
+        recipe.rigType,
+        [...skippedAnimations].reverse().find(isIdleEntry) ?? null,
+        cacheScope,
+        signal
       ),
     ]);
 
@@ -441,16 +978,35 @@ export async function composeOutfitAvatar(
       defaultShirtApplied: Boolean(recipe.defaultShirtApplied),
       defaultPantsApplied: Boolean(recipe.defaultPantsApplied),
     });
+    const warn = (message: string) => {
+      if (!character.warnings.includes(message)) character.warnings.push(message);
+    };
+    templateWarnings.forEach(warn);
+    bodyAnimations.warnings.forEach(warn);
+    if (shirtTextureId || pantsTextureId || tshirtTextureId) {
+      warn("Classic clothing projection is approximate in Local 3D; use Roblox 3D for an exact render.");
+    }
+    if (skippedAnimations.some((entry) => !isIdleEntry(entry))) {
+      warn("Facial moods and non-idle animations are not applied automatically in Local 3D; select a motion to preview it.");
+    }
+    if (skippedMakeup.length) {
+      warn("Makeup is not supported in Local 3D; use Roblox 3D for its projection.");
+    }
 
     // Apply custom body part bundles, DynamicHeads, and R6 CharacterMeshes
     const customBodyParts = new Map<string, RbxInstance>();
     const customCharacterMeshes = new Map<number, RbxInstance>();
     let headOverrideInst: RbxInstance | null = null;
-    let headBakedMeshId: number | null = null;
     let hasDynamicHead = false;
 
-    for (const { entry, model, sourceModel } of loadedBodyModels) {
-      if (!model) continue;
+    for (const { entry, model, usedSourceFallback } of loadedBodyModels) {
+      if (!model) {
+        warn(`Could not load ${entry.cached?.name || `${entry.assetType} ${entry.assetId}`}.`);
+        continue;
+      }
+      if (usedSourceFallback) {
+        warn(`Formatted head ${entry.assetId} was unavailable; using its source model.`);
+      }
       const { parts, characterMeshes } = extractBodyPartInstances(model, recipe.rigType);
       const t = compactType(entry.assetType);
 
@@ -465,13 +1021,6 @@ export async function composeOutfitAvatar(
           ) {
             hasDynamicHead = true;
           }
-          if (sourceModel) {
-            const bakedSm =
-              findFirstDescendantByClass(sourceModel, "SpecialMesh") ||
-              findFirstDescendantByClass(sourceModel, "FileMesh");
-            const bakedId = bakedSm ? getPropAssetId(bakedSm, "MeshId", "MeshContent") : null;
-            if (bakedId) headBakedMeshId = bakedId;
-          }
           customBodyParts.set("Head", headInst);
         }
         continue;
@@ -483,6 +1032,9 @@ export async function composeOutfitAvatar(
       for (const [bpEnum, cm] of characterMeshes) {
         if (!customCharacterMeshes.has(bpEnum)) customCharacterMeshes.set(bpEnum, cm);
       }
+    }
+    if (hasDynamicHead) {
+      warn("Dynamic heads are shown without facial expressions in Local 3D.");
     }
 
     let loadedItems = 0;
@@ -534,16 +1086,9 @@ export async function composeOutfitAvatar(
 
             if (headCustom.className === "MeshPart") {
               part.className = "MeshPart";
-              const fmtMeshId = getPropAssetId(headCustom, "MeshId", "MeshContent");
-              if (headBakedMeshId && fmtMeshId && headBakedMeshId !== fmtMeshId) {
-                part.meshId = headBakedMeshId;
-                part.fallbackMeshId = fmtMeshId;
-                part.initialSize = null;
-              } else {
-                part.meshId = fmtMeshId;
-                part.fallbackMeshId = null;
-                part.initialSize = getPropVec3(headCustom, "InitialSize");
-              }
+              part.meshId = getPropAssetId(headCustom, "MeshId", "MeshContent");
+              part.fallbackMeshId = null;
+              part.initialSize = getPropVec3(headCustom, "InitialSize");
               part.originalSize = readOriginalSize(headCustom, part.originalSize);
               part.surfaceAppearance = extractSurfaceAppearance(headCustom);
               part.textureId = getPropAssetId(
@@ -581,16 +1126,9 @@ export async function composeOutfitAvatar(
 
         if (customInst.className === "MeshPart") {
           part.className = "MeshPart";
-          const fmtMeshId = getPropAssetId(customInst, "MeshId", "MeshContent") ?? part.meshId;
-          if (part.name === "Head" && headBakedMeshId && fmtMeshId && headBakedMeshId !== fmtMeshId) {
-            part.meshId = headBakedMeshId;
-            part.fallbackMeshId = fmtMeshId;
-            part.initialSize = null;
-          } else {
-            part.meshId = fmtMeshId;
-            part.fallbackMeshId = null;
-            part.initialSize = getPropVec3(customInst, "InitialSize");
-          }
+          part.meshId = getPropAssetId(customInst, "MeshId", "MeshContent") ?? part.meshId;
+          part.fallbackMeshId = null;
+          part.initialSize = getPropVec3(customInst, "InitialSize");
           part.originalSize = readOriginalSize(customInst, part.originalSize);
           part.surfaceAppearance = extractSurfaceAppearance(customInst);
           part.textureId = getPropAssetId(customInst, "TextureID", "TextureId", "TextureContent");
@@ -626,8 +1164,14 @@ export async function composeOutfitAvatar(
     let hasLayeredClothing = false;
     let equippedGearCount = 0;
 
-    for (const { entry, model } of loadedAccessoryModels) {
-      if (!model) continue;
+    for (const { entry, model, usedSourceFallback } of loadedAccessoryModels) {
+      if (!model) {
+        warn(`Could not load ${entry.cached?.name || `${entry.assetType} ${entry.assetId}`}.`);
+        continue;
+      }
+      if (usedSourceFallback) {
+        warn(`Formatted accessory ${entry.assetId} was unavailable; using its source model.`);
+      }
       const toolRoot = findFirstDescendantByClass(model, "Tool");
       const accessoryRoot =
         findFirstDescendantByClass(model, "Accessory") || toolRoot || model[0];
@@ -754,6 +1298,11 @@ export async function composeOutfitAvatar(
 
     // 4. Solve exact Studio proportions, RigAttachments, Motor6Ds, and accessory scales
     character.applyScales(recipe.scales);
+    if (bodyAnimations.reference) {
+      character.applyPose(
+        referenceBodyPose(bodyAnimations.reference, bodyAnimations.referenceKeyframe)
+      );
+    }
 
     // 5. Fetch composite clothing textures + all body/accessory .mesh geometries in parallel
     const headPart = character.parts.get("Head");
@@ -777,37 +1326,56 @@ export async function composeOutfitAvatar(
         skipDefaultFace,
         characterMeshBaseTextureIds: baseTexIds,
         characterMeshOverlayTextureIds: overlayTexIds,
+        includeClothingOverlays:
+          recipe.rigType === "R15" &&
+          partGeomEntries.some((part) =>
+            Boolean(part.surfaceAppearance?.colorMapId || part.specialMesh?.textureId || part.textureId)
+          ),
+        cacheScope,
+        onImageLoadFailure: (id) => warn(`Could not load texture ${id}.`),
+      }).then((textures) => {
+        track(textures);
+        return textures;
       }),
       Promise.all(
         partGeomEntries.map(async (part) => {
-          let geom = part.meshId ? await fetchMeshGeometryClone(part.meshId) : null;
+          let geom = part.meshId ? await fetchMeshGeometryClone(part.meshId, cacheScope) : null;
           if (!geom && part.fallbackMeshId) {
-            geom = await fetchMeshGeometryClone(part.fallbackMeshId);
+            geom = await fetchMeshGeometryClone(part.fallbackMeshId, cacheScope);
           }
+          if (geom) track(geom);
           return {
             name: part.name,
             isCustom: part.isCustomAsset,
+            meshId: part.meshId,
             geom,
           };
         })
       ),
       Promise.all(
-        character.accessories.map(async (acc, idx) => ({
-          idx,
-          geom: acc.meshId ? await fetchMeshGeometryClone(acc.meshId) : null,
-        }))
+        character.accessories.map(async (acc, idx) => {
+          const geom = acc.meshId ? await fetchMeshGeometryClone(acc.meshId, cacheScope) : null;
+          if (geom) track(geom);
+          return { idx, geom };
+        })
       ),
     ]);
 
-    track(compositeTex);
     throwIfAborted(signal);
 
     const partGeometries = new Map<string, THREE.BufferGeometry>();
+    let missingDefaultBodyMesh = false;
     for (const item of partGeomList) {
       if (item.geom) {
         partGeometries.set(item.name, item.geom);
         if (item.isCustom) loadedItems += 1;
+      } else if (item.meshId) {
+        if (item.isCustom) warn(`Could not load ${item.name} mesh ${item.meshId}.`);
+        else missingDefaultBodyMesh = true;
       }
+    }
+    if (missingDefaultBodyMesh) {
+      warn("Some default body meshes could not be loaded; approximate shapes are shown.");
     }
 
     const accessoryGeometries = new Map<number, THREE.BufferGeometry>();
@@ -815,6 +1383,11 @@ export async function composeOutfitAvatar(
       if (item.geom) {
         accessoryGeometries.set(item.idx, item.geom);
         loadedItems += 1;
+      } else {
+        const accessory = character.accessories[item.idx];
+        if (accessory.meshId) {
+          warn(`Could not load ${accessory.name} mesh ${accessory.meshId}.`);
+        }
       }
     }
 
@@ -824,8 +1397,16 @@ export async function composeOutfitAvatar(
       partGeometries,
       accessoryGeometries,
       compositeTextures: compositeTex,
-      loadTexture: loadTextureInstance,
+      loadTexture: async (id) => {
+        const texture = await loadTextureInstance(id, cacheScope);
+        if (texture) track(texture);
+        else warn(`Could not load texture ${id}.`);
+        return texture;
+      },
       loadedItems,
+      bodyAnimation: bodyAnimations.playback,
+      loadBodyAnimation: (assetId, loadOptions) =>
+        loadBodyAnimation(assetId, recipe.rigType, { ...loadOptions, cacheScope }),
       trackDisposable: track,
       disposeAll,
       signal,
@@ -842,7 +1423,7 @@ export async function composeOutfitAvatar(
  */
 export async function composeSingleAsset(
   assetId: number,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; cacheScope?: string }
 ): Promise<{
   root: THREE.Group;
   aabb: { min: RbxVec3; max: RbxVec3 };
@@ -850,9 +1431,10 @@ export async function composeSingleAsset(
   dispose(): void;
 } | null> {
   const signal = options?.signal;
+  const cacheScope = options?.cacheScope ?? "default";
   throwIfAborted(signal);
 
-  const model = await fetchAssetModel(assetId);
+  const model = await fetchAssetModel(assetId, undefined, cacheScope);
   throwIfAborted(signal);
   if (!model || model.length === 0) return null;
 
@@ -872,7 +1454,7 @@ export async function composeSingleAsset(
     if (part.className === "MeshPart") {
       const meshId = getPropAssetId(part, "MeshId", "MeshContent");
       if (!meshId) continue;
-      const geom = await fetchMeshGeometryClone(meshId);
+      const geom = await fetchMeshGeometryClone(meshId, cacheScope);
       if (!geom) continue;
       scaleGeometryToTarget(
         geom,
@@ -896,7 +1478,7 @@ export async function composeSingleAsset(
         alphaMode: sa?.alphaMode ?? "overlay",
         rbxColor:
           sa?.colorHex ?? (sa?.alphaMode === "tintmask" ? colorHex : null),
-        loadTexture: loadTextureInstance,
+        loadTexture: (id) => loadTextureInstance(id, cacheScope),
         trackDisposable: track,
       });
 
@@ -908,7 +1490,7 @@ export async function composeSingleAsset(
     } else {
       const sm = extractSpecialMesh(part);
       if (!sm || !sm.meshId) continue;
-      const geom = await fetchMeshGeometryClone(sm.meshId);
+      const geom = await fetchMeshGeometryClone(sm.meshId, cacheScope);
       if (!geom) continue;
       geom.scale(sm.scale.x, sm.scale.y, sm.scale.z);
       if (sm.offset.x !== 0 || sm.offset.y !== 0 || sm.offset.z !== 0) {
@@ -932,7 +1514,7 @@ export async function composeSingleAsset(
         transparency: getPropNumber(part, 0, "Transparency"),
         rbxColor,
         alphaMode: "overlay",
-        loadTexture: loadTextureInstance,
+        loadTexture: (id) => loadTextureInstance(id, cacheScope),
         trackDisposable: track,
       });
 

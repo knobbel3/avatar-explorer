@@ -20,6 +20,33 @@ export interface CatalogParentCategorySpec {
   subfilters: CatalogSubFilterSpec[];
 }
 
+export const ANIMATIONS_TAXONOMY = "9fPpW3SJ6UkieQU5jJ4dgP";
+export const ANIMATION_PACKS_TAXONOMY = "whf6kUVBwk2xdwKUmRYN6G";
+export const EMOTES_TAXONOMY = "ioNxAT977DFP2hMnAJbsbF";
+export const MOTION_ASSETS_FILTER_ID = "animation-motion-assets";
+export const CATALOG_MOTION_ASSET_TYPE_IDS = [24, 48, 49, 50, 51, 52, 53, 54, 55, 56, 78];
+
+export function isCatalogAnimationPack(assetType: string): boolean {
+  const type = assetType.toLowerCase().replace(/[\s_-]+/g, "");
+  return ["avataranimations", "animations", "animationbundle", "animationpack"].includes(type);
+}
+
+export function catalogTypeFilterParams(
+  parent: CatalogParentCategorySpec,
+  subfilter: CatalogSubFilterSpec | null
+): URLSearchParams {
+  const params = new URLSearchParams();
+  if (subfilter?.taxonomy) {
+    params.set("taxonomy", subfilter.taxonomy);
+  } else if (subfilter?.assetTypeIds?.length || subfilter?.bundleTypeIds?.length) {
+    for (const id of subfilter.assetTypeIds || []) params.append("assetTypeIds", String(id));
+    for (const id of subfilter.bundleTypeIds || []) params.append("bundleTypeIds", String(id));
+  } else {
+    params.set("taxonomy", parent.taxonomy);
+  }
+  return params;
+}
+
 export const CATALOG_SORT_OPTIONS: ReadonlyArray<{
   id: number;
   label: string;
@@ -111,6 +138,37 @@ export const DEFAULT_CATALOG_PARENTS: ReadonlyArray<CatalogParentCategorySpec> =
       { id: "eyebrows", label: "Eyebrows", taxonomy: "1cMbsG373EMD4ncRqGhtyZ" },
     ],
   },
+  {
+    id: "animations",
+    label: "Animations",
+    taxonomy: ANIMATIONS_TAXONOMY,
+    subfilters: [
+      {
+        id: "all-animations",
+        label: "All Animations",
+        taxonomy: ANIMATIONS_TAXONOMY,
+        assetTypeIds: [61],
+        bundleTypeIds: [2],
+      },
+      {
+        id: "animationbundles",
+        label: "Animation Packs",
+        taxonomy: ANIMATION_PACKS_TAXONOMY,
+        bundleTypeIds: [2],
+      },
+      {
+        id: "emoteanimations",
+        label: "Emotes",
+        taxonomy: EMOTES_TAXONOMY,
+        assetTypeIds: [61],
+      },
+      {
+        id: MOTION_ASSETS_FILTER_ID,
+        label: "Motion Assets",
+        assetTypeIds: [...CATALOG_MOTION_ASSET_TYPE_IDS],
+      },
+    ],
+  },
 ];
 
 export function mergeLiveTaxonomyWithDefaults(
@@ -124,7 +182,13 @@ export function mergeLiveTaxonomyWithDefaults(
   const result: CatalogParentCategorySpec[] = [];
 
   for (const raw of live.categories) {
-    const id = raw.id.toLowerCase();
+    const rawId = raw.id.toLowerCase();
+    const compactId = rawId.replace(/[\s_-]+/g, "");
+    if (/^(?:avatar)?backgrounds?$/.test(compactId) || /^backgrounds?$/i.test(raw.label.trim())) {
+      continue;
+    }
+    const id = compactId === "avataranimations" ? "animations" : rawId;
+    if (result.some((category) => category.id === id)) continue;
     const fallback = defaultsById.get(id);
     if (!raw.taxonomy) continue;
 
@@ -139,7 +203,13 @@ export function mergeLiveTaxonomyWithDefaults(
     }
 
     const subfilters: CatalogSubFilterSpec[] = [
-      { id: `all-${id}`, label: `All ${raw.label}`, taxonomy: raw.taxonomy },
+      {
+        id: `all-${id}`,
+        label: `All ${raw.label || fallback?.label || id}`,
+        taxonomy: raw.taxonomy,
+        assetTypeIds: raw.assetTypeIds,
+        bundleTypeIds: raw.bundleTypeIds,
+      },
     ];
 
     if (id === "clothing") {
@@ -156,13 +226,33 @@ export function mergeLiveTaxonomyWithDefaults(
 
     const seenTax = new Set<string>([raw.taxonomy]);
     for (const s of raw.subcategories || []) {
-      if (!s.taxonomy || seenTax.has(s.taxonomy)) continue;
-      seenTax.add(s.taxonomy);
+      if (!s.taxonomy && !s.assetTypeIds?.length && !s.bundleTypeIds?.length) continue;
+      if (s.taxonomy && seenTax.has(s.taxonomy)) continue;
+      if (s.taxonomy) seenTax.add(s.taxonomy);
       subfilters.push({
         id: s.id,
         label: s.label,
         taxonomy: s.taxonomy,
+        assetTypeIds: s.assetTypeIds,
+        bundleTypeIds: s.bundleTypeIds,
       });
+    }
+
+    if (id === "animations" && fallback) {
+      for (const sub of fallback.subfilters.slice(1)) {
+        const alreadyPresent = subfilters.slice(1).some(
+          (existing) =>
+            existing.id === sub.id ||
+            (sub.taxonomy && existing.taxonomy === sub.taxonomy) ||
+            (sub.id === "animationbundles" &&
+              existing.bundleTypeIds?.includes(2) &&
+              !existing.assetTypeIds?.length) ||
+            (sub.id === "emoteanimations" &&
+              existing.assetTypeIds?.includes(61) &&
+              !existing.bundleTypeIds?.length)
+        );
+        if (!alreadyPresent) subfilters.push(sub);
+      }
     }
 
     if (fallback && subfilters.length <= 1) {
@@ -177,7 +267,14 @@ export function mergeLiveTaxonomyWithDefaults(
     }
   }
 
-  return result.length > 0 ? result : [...DEFAULT_CATALOG_PARENTS];
+  if (result.length === 0) return [...DEFAULT_CATALOG_PARENTS];
+
+  if (!result.some((category) => category.id === "animations")) {
+    const animations = defaultsById.get("animations");
+    if (animations) result.push(animations);
+  }
+
+  return result;
 }
 
 // ---------------------------------------------------------------------------

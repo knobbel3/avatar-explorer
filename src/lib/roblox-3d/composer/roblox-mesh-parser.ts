@@ -138,6 +138,13 @@ function readBinaryVerticesAndFaces(
   return { positions, normals, uvs, indices };
 }
 
+function firstLodRange(offsets: number[], numFaces: number): [number, number] {
+  const [start, end] = offsets;
+  return offsets.length >= 2 && end > start && end <= numFaces
+    ? [start, end]
+    : [0, numFaces];
+}
+
 function parseChunkedV6V7(bytes: Uint8Array, view: DataView, version: string, startOffset: number) {
   let off = startOffset;
   let coreMeshVer = 0;
@@ -235,13 +242,11 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
     const faceOffset = vertOffset + numVerts * vertexSize;
     const lodOffset = faceOffset + numFaces * 12;
 
-    let lod0End = numFaces;
+    let lodRange: [number, number] = [0, numFaces];
     if (numLods >= 2 && lodOffset + lodSize * 2 <= bytes.length) {
       const start = view.getUint32(lodOffset, true);
       const end = view.getUint32(lodOffset + lodSize, true);
-      if (end > start && end <= numFaces) {
-        lod0End = end;
-      }
+      lodRange = firstLodRange([start, end], numFaces);
     }
 
     const { positions, normals, uvs, indices } = readBinaryVerticesAndFaces(
@@ -250,14 +255,14 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
       numVerts,
       vertexSize,
       faceOffset,
-      0,
-      lod0End
+      lodRange[0],
+      lodRange[1]
     );
     return {
       geometry: finalizeGeometry(positions, normals, uvs, indices),
       version,
       vertexCount: numVerts,
-      faceCount: lod0End,
+      faceCount: lodRange[1] - lodRange[0],
     };
   }
 
@@ -277,13 +282,11 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
     const faceOffset = vertOffset + numVerts * vertexSize + envelopesSize;
     const lodOffset = faceOffset + numFaces * 12;
 
-    let lod0End = numFaces;
+    let lodRange: [number, number] = [0, numFaces];
     if (numLods >= 2 && lodOffset + 8 <= bytes.length) {
       const start = view.getUint32(lodOffset, true);
       const end = view.getUint32(lodOffset + 4, true);
-      if (end > start && end <= numFaces) {
-        lod0End = end;
-      }
+      lodRange = firstLodRange([start, end], numFaces);
     }
 
     const { positions, normals, uvs, indices } = readBinaryVerticesAndFaces(
@@ -292,14 +295,14 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
       numVerts,
       vertexSize,
       faceOffset,
-      0,
-      lod0End
+      lodRange[0],
+      lodRange[1]
     );
     return {
       geometry: finalizeGeometry(positions, normals, uvs, indices),
       version,
       vertexCount: numVerts,
-      faceCount: lod0End,
+      faceCount: lodRange[1] - lodRange[0],
     };
   }
 
@@ -316,10 +319,7 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
       const numFacesOffset = vertOffset + numVerts * 40;
       const numFaces = cv.getUint32(numFacesOffset, true);
       const faceOffset = numFacesOffset + 4;
-      const lod0End =
-        lodOffsets.length >= 2 && lodOffsets[1] > lodOffsets[0] && lodOffsets[1] <= numFaces
-          ? lodOffsets[1]
-          : numFaces;
+      const lodRange = firstLodRange(lodOffsets, numFaces);
 
       const { positions, normals, uvs, indices } = readBinaryVerticesAndFaces(
         cv,
@@ -327,14 +327,14 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
         numVerts,
         40,
         faceOffset,
-        0,
-        lod0End
+        lodRange[0],
+        lodRange[1]
       );
       return {
         geometry: finalizeGeometry(positions, normals, uvs, indices),
         version,
         vertexCount: numVerts,
-        faceCount: lod0End,
+        faceCount: lodRange[1] - lodRange[0],
       };
     }
 
@@ -359,10 +359,12 @@ export async function parseRobloxMesh(bytes: Uint8Array): Promise<ParsedRobloxMe
         uvAttr.needsUpdate = true;
       }
 
-      if (lodOffsets.length >= 2 && lodOffsets[1] > lodOffsets[0]) {
-        const idxAttr = geometry.getIndex();
-        if (idxAttr && lodOffsets[1] * 3 < idxAttr.count) {
-          const slice = idxAttr.array.slice(lodOffsets[0] * 3, lodOffsets[1] * 3);
+      const idxAttr = geometry.getIndex();
+      if (idxAttr) {
+        const totalFaces = Math.floor(idxAttr.count / 3);
+        const lodRange = firstLodRange(lodOffsets, totalFaces);
+        if (lodRange[0] !== 0 || lodRange[1] !== totalFaces) {
+          const slice = idxAttr.array.slice(lodRange[0] * 3, lodRange[1] * 3);
           geometry.setIndex(new THREE.BufferAttribute(slice, 1));
         }
       }

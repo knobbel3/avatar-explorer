@@ -1,6 +1,6 @@
 import * as THREE from "three";
 
-export type RobloxAlphaMode = "overlay" | "tintmask" | "transparent";
+export type RobloxAlphaMode = "overlay" | "tintmask" | "transparent" | "opaque";
 
 export interface RobloxMaterialUserData {
   rbx_alphamode?: RobloxAlphaMode | string;
@@ -46,6 +46,17 @@ const ROBLOX_SURFACE_MAP_FRAGMENT = /* glsl */ `
 #endif
 `;
 
+const ROBLOX_CLOTHING_MAP_FRAGMENT = /* glsl */ `
+#ifdef USE_MAP
+  vec4 clothingColor = texture2D( rbxClothingMap, vMapUv );
+  float clothingAlpha = clothingColor.a * rbxBaseOpacity;
+  float combinedAlpha = clothingAlpha + diffuseColor.a * ( 1.0 - clothingColor.a );
+  diffuseColor.rgb = ( clothingColor.rgb * clothingAlpha
+    + diffuseColor.rgb * diffuseColor.a * ( 1.0 - clothingColor.a ) ) / max( combinedAlpha, 0.00001 );
+  diffuseColor.a = combinedAlpha;
+#endif
+`;
+
 /**
  * Roblox roughnessMap override (from Thumbnails3d.js sh):
  * Uses green channel directly with 0.045 lower clamp.
@@ -87,17 +98,21 @@ export function patchRobloxStandardMaterial(
   material: THREE.MeshStandardMaterial,
   options?: {
     isTransparentOrVertexAlpha?: boolean;
+    applyTextureAlpha?: boolean;
+    clothingTexture?: THREE.Texture | null;
   }
 ): THREE.MeshStandardMaterial {
   const userData = (material.userData ?? {}) as RobloxMaterialUserData;
   const rbxColor = userData.rbx_color;
   const isTransparent = Boolean(options?.isTransparentOrVertexAlpha);
+  const applyTextureAlpha = Boolean(options?.applyTextureAlpha);
+  const clothingTexture = options?.clothingTexture;
   const useSurfaceMode = isTransparent || Boolean(rbxColor);
 
   let blendMode: 0 | 1 | 2 = 0;
   if (useSurfaceMode) {
     const alphaMode = (userData.rbx_alphamode || "overlay").toLowerCase();
-    if (rbxColor && alphaMode !== "transparent") {
+    if (rbxColor && alphaMode !== "transparent" && alphaMode !== "opaque") {
       blendMode = alphaMode === "tintmask" ? 1 : 2;
     } else {
       blendMode = 0;
@@ -113,29 +128,37 @@ export function patchRobloxStandardMaterial(
     : new THREE.Color().setRGB(1, 1, 1);
 
   material.onBeforeCompile = (shader) => {
+    let mapFragment = ROBLOX_DEFAULT_MAP_FRAGMENT;
     if (useSurfaceMode) {
       shader.uniforms.rbxColor = { value: uniformColor };
       shader.uniforms.rbxBlendMode = { value: blendMode };
       shader.fragmentShader =
         "uniform vec3 rbxColor;\nuniform int rbxBlendMode;\n" + shader.fragmentShader;
-      shader.fragmentShader = shader.fragmentShader.replace(
-        "#include <map_fragment>",
-        ROBLOX_SURFACE_MAP_FRAGMENT
-      );
-    } else {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        "#include <map_fragment>",
-        ROBLOX_DEFAULT_MAP_FRAGMENT
-      );
+      mapFragment = applyTextureAlpha
+        ? ROBLOX_SURFACE_MAP_FRAGMENT.replace(
+            "  #ifdef USE_ALPHATEST\n    diffuseColor.a = sampledDiffuseColor.a;\n  #endif",
+            "  diffuseColor.a *= sampledDiffuseColor.a;"
+          )
+        : ROBLOX_SURFACE_MAP_FRAGMENT;
     }
+    if (clothingTexture) {
+      shader.uniforms.rbxClothingMap = { value: clothingTexture };
+      shader.fragmentShader = "uniform sampler2D rbxClothingMap;\n" + shader.fragmentShader;
+      mapFragment = `float rbxBaseOpacity = diffuseColor.a;\n${mapFragment}\n${ROBLOX_CLOTHING_MAP_FRAGMENT}`;
+    }
+    shader.fragmentShader = shader.fragmentShader.replace("#include <map_fragment>", mapFragment);
 
     shader.fragmentShader = shader.fragmentShader
       .replace("#include <roughnessmap_fragment>", ROBLOX_ROUGHNESSMAP_FRAGMENT)
       .replace("#include <metalnessmap_fragment>", ROBLOX_METALNESSMAP_FRAGMENT);
   };
 
-  material.customProgramCacheKey = () =>
-    useSurfaceMode ? "roblox-std-surface" : "roblox-std-default";
+  material.customProgramCacheKey = () => {
+    const base = useSurfaceMode
+      ? applyTextureAlpha ? "roblox-std-surface-alpha" : "roblox-std-surface"
+      : "roblox-std-default";
+    return clothingTexture ? `${base}-clothing` : base;
+  };
 
   material.needsUpdate = true;
   return material;

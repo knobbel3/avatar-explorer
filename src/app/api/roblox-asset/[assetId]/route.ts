@@ -25,13 +25,15 @@ export async function GET(
       status: 200,
       headers: {
         "Content-Type": result.contentType,
-        "Cache-Control": "public, max-age=86400",
+        "Cache-Control": "private, no-store",
         ...(result.assetTypeId !== null
           ? { "X-Roblox-Asset-Type": String(result.assetTypeId) }
           : {}),
       },
     });
   } catch (err) {
-    return jsonErrorResponse(err);
+    const response = jsonErrorResponse(err);
+    response.headers.set("Cache-Control", "private, no-store");
+    return response;
   }
 }

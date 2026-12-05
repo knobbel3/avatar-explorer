@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { Roblox3DAabb, Roblox3DCameraSpec } from "../types";
+import type { BodyAnimation, BodyAnimationLoadResult, BodyMotion } from "./body-animation";
 import type { VirtualCharacterModel } from "./character-datamodel";
 
 export type AvatarPartScaleType = "Classic" | "ProportionsNormal" | "ProportionsSlender";
@@ -43,6 +44,22 @@ export interface RbxInstance {
   children: RbxInstance[];
 }
 
+export interface BodyAnimationPlayer {
+  duration: number;
+  loop: boolean;
+  advance(deltaSeconds: number): boolean;
+}
+
+export type AvatarAnimationLoadResult =
+  | {
+      status: "ready" | "partial";
+      assetId: number;
+      resolvedAssetId: number;
+      player: BodyAnimationPlayer;
+      warnings: string[];
+    }
+  | Extract<BodyAnimationLoadResult, { status: "error" }>;
+
 export interface ComposedAvatarResult {
   character: VirtualCharacterModel;
   root: THREE.Group;
@@ -52,7 +69,21 @@ export interface ComposedAvatarResult {
   camera: Roblox3DCameraSpec;
   loadedItems: number;
   warnings: string[];
+  animation: BodyAnimationPlayer | null;
+  createAnimationPlayer?(animation: BodyAnimation): BodyAnimationPlayer;
+  loadAnimation?(
+    assetId: number,
+    options?: { motion?: BodyMotion; signal?: AbortSignal }
+  ): Promise<AvatarAnimationLoadResult>;
   dispose(): void;
+}
+
+export interface AnimatableComposedAvatarResult extends ComposedAvatarResult {
+  createAnimationPlayer(animation: BodyAnimation): BodyAnimationPlayer;
+  loadAnimation(
+    assetId: number,
+    options?: { motion?: BodyMotion; signal?: AbortSignal }
+  ): Promise<AvatarAnimationLoadResult>;
 }
 
 export function vec3(x = 0, y = 0, z = 0): RbxVec3 {

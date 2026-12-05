@@ -27,3 +27,32 @@ Open `http://127.0.0.1:3000`.
   $env:ROBLOSECURITY="your_cookie_value"
   npm run dev
   ```
+
+### Local 3D composer
+
+The Creator stage and item/outfit previews can compose avatars locally without Roblox Studio.
+Public Roblox assets load anonymously when available; some meshes and textures require a
+connected account. Missing assets are reported in the preview, and the Creator stage can
+retry unavailable assets. Connecting or disconnecting in another tab refreshes local asset
+loads when the browser supports cross-tab messaging.
+
+Creator's catalog includes animation packs and emotes. Try a pack or emote, then open
+**Wearing** and **Animations & Emotes** to preview or remove individual motions and emotes.
+Equipped emotes are saved with the outfit; when all emote slots are occupied, choose
+which one to replace or cancel.
+
+The Creator stage starts paused. **Animate** controls playback independently of camera
+rotation. Requesting playback from Roblox 3D switches to Local 3D with a notice. Local
+playback supports compatible linear, full-weight body keyframes; unavailable or unsupported
+clips produce warnings. Facial tracks in emotes are not rendered and are reported as
+partial previews. Dynamic-head facial expressions, moods, makeup projection, and facial
+animation are not yet supported locally. Classic clothing projection is approximate,
+especially on custom body meshes; layered clothing uses a best-fit preview rather than
+native cage fitting. Select **Roblox** for the official static 3D rendering when available.
+
+Run the offline composer tests and type check with:
+
+```bash
+npm test
+npm run typecheck
+```

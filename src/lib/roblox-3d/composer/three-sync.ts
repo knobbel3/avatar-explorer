@@ -1,5 +1,12 @@
 import * as THREE from "three";
 import { patchRobloxStandardMaterial } from "../shaders";
+import {
+  bodyPoseKey,
+  sampleBodyAnimation,
+  type BodyAnimation,
+  type BodyAnimationLoadResult,
+  type BodyMotion,
+} from "./body-animation";
 import type {
   VirtualBodyPart,
   VirtualCharacterModel,
@@ -16,7 +23,8 @@ import { CANONICAL_R15_PARTS } from "./canonical-rigs";
 import {
   applyMatrix4ToObject,
   cframeToMatrix4,
-  type ComposedAvatarResult,
+  type AnimatableComposedAvatarResult,
+  type BodyAnimationPlayer,
   type CompositeSlot,
   type RbxVec3,
 } from "./types";
@@ -133,9 +141,10 @@ export async function createSurfaceMaterial(params: {
   metalnessMapId?: number | null;
   doubleSided?: boolean;
   transparency?: number;
-  alphaMode?: "overlay" | "tintmask" | "transparent";
+  alphaMode?: VirtualSurfaceAppearance["alphaMode"];
   rbxColor?: string | null;
   overrideTexture?: THREE.Texture | null;
+  clothingTexture?: THREE.Texture | null;
   loadTexture: (assetId: number) => Promise<THREE.Texture | null>;
   trackDisposable: (res: { dispose(): void }) => void;
 }): Promise<THREE.MeshStandardMaterial> {
@@ -156,7 +165,8 @@ export async function createSurfaceMaterial(params: {
   if (metalnessTex) params.trackDisposable(metalnessTex);
 
   const transparency = params.transparency ?? 0;
-  const isTransparent = transparency > 0.01;
+  const isTextureTransparent = params.alphaMode === "transparent";
+  const isTransparent = transparency > 0 || isTextureTransparent;
   const mat = new THREE.MeshStandardMaterial({
     color: rawColorFromHex(params.baseColorHex, 0xffffff),
     map: albedoTex || null,
@@ -167,16 +177,19 @@ export async function createSurfaceMaterial(params: {
     metalness: 0.0,
     side: params.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
     transparent: isTransparent,
+    alphaTest: isTextureTransparent ? 0.000001 : 0,
     opacity: Math.max(0, Math.min(1, 1 - transparency)),
   });
 
-  if (params.rbxColor) {
+  if (params.rbxColor || params.alphaMode === "opaque") {
     mat.userData.rbx_color = rawColorFromHex(params.rbxColor, 0xffffff);
-    mat.userData.rbx_alphamode = params.alphaMode || "overlay";
   }
+  mat.userData.rbx_alphamode = params.alphaMode || "overlay";
 
   patchRobloxStandardMaterial(mat, {
-    isTransparentOrVertexAlpha: isTransparent || params.alphaMode === "transparent",
+    isTransparentOrVertexAlpha: isTextureTransparent,
+    applyTextureAlpha: isTextureTransparent,
+    clothingTexture: albedoTex ? params.clothingTexture : null,
   });
 
   params.trackDisposable(mat);
@@ -219,16 +232,15 @@ async function buildBodyPartMaterial(params: {
   const classicClothingCoversSlot =
     rigType === "R15" && slotHasClassicClothing(part.slot, description);
 
-  // 1. Custom textured part / DynamicHead / PBR SurfaceAppearance uses its own maps over body color,
-  // unless classic R15 Shirt/Pants/T-Shirt covers this body part slot (e.g. UGC body bundles).
-  if (!classicClothingCoversSlot && (directTexId || hasExplicitSaMaps)) {
+  // 1. Custom textured parts keep their own maps beneath classic R15 clothing.
+  if ((directTexId || hasExplicitSaMaps) && (!classicClothingCoversSlot || directTexId)) {
     const { effectiveBaseHex, rbxColor } = resolveMaterialTintOptions({
       baseColorHex: part.colorHex,
       textureId: directTexId,
       sa,
       vertexColorHex: part.specialMesh?.vertexColorHex ?? null,
     });
-    return createSurfaceMaterial({
+    const material = await createSurfaceMaterial({
       baseColorHex: effectiveBaseHex,
       textureId: directTexId,
       normalMapId: sa?.normalMapId ?? null,
@@ -238,9 +250,14 @@ async function buildBodyPartMaterial(params: {
       transparency: part.transparency,
       alphaMode: sa?.alphaMode ?? "overlay",
       rbxColor,
+      clothingTexture:
+        part.slot !== "head" && classicClothingCoversSlot
+          ? compositeTextures.clothingOverlays[part.slot]
+          : null,
       loadTexture,
       trackDisposable,
     });
+    if (material.map || !classicClothingCoversSlot) return material;
   }
 
   // 2. Head marked with "NoFace" and no explicit texture renders plain skin color
@@ -315,10 +332,15 @@ export async function syncCharacterToThree(params: {
   compositeTextures: CompositeAvatarTextures;
   loadTexture: (assetId: number) => Promise<THREE.Texture | null>;
   loadedItems: number;
+  bodyAnimation?: BodyAnimation | null;
+  loadBodyAnimation?: (
+    assetId: number,
+    options?: { motion?: BodyMotion; signal?: AbortSignal }
+  ) => Promise<BodyAnimationLoadResult>;
   trackDisposable: (res: { dispose(): void }) => void;
   disposeAll: () => void;
   signal?: AbortSignal;
-}): Promise<ComposedAvatarResult> {
+}): Promise<AnimatableComposedAvatarResult> {
   const {
     character,
     partGeometries,
@@ -326,6 +348,8 @@ export async function syncCharacterToThree(params: {
     compositeTextures,
     loadTexture,
     loadedItems,
+    bodyAnimation,
+    loadBodyAnimation,
     trackDisposable,
     disposeAll,
     signal,
@@ -523,6 +547,62 @@ export async function syncCharacterToThree(params: {
   const distance =
     (halfExtent * 1.18) / Math.tan(THREE.MathUtils.degToRad(fov * 0.5)) + size.z * 0.35;
 
+  let disposed = false;
+  const disposalController = new AbortController();
+  const makePlayer = (clip: BodyAnimation, inPlace: boolean): BodyAnimationPlayer => {
+    if (disposed) throw new Error("Cannot animate a disposed avatar");
+    if (clip.rigType !== character.rigType) {
+      throw new Error(`Animation is incompatible with the ${character.rigType} rig`);
+    }
+    if (clip.duration <= 0 || clip.tracks.size === 0) {
+      throw new Error("Animation has no playable duration or body tracks");
+    }
+    let elapsed = 0;
+    let finished = false;
+    return {
+      duration: clip.duration,
+      loop: clip.loop,
+      advance(deltaSeconds: number): boolean {
+        if (disposed) throw new Error("Cannot animate a disposed avatar");
+        if (!Number.isFinite(deltaSeconds) || deltaSeconds < 0) {
+          throw new Error("Animation delta must be a non-negative finite number");
+        }
+        if (finished) {
+          elapsed = 0;
+          finished = false;
+        }
+        elapsed += deltaSeconds;
+        const pose = sampleBodyAnimation(clip, elapsed, { allowPartial: true });
+        if (inPlace) {
+          const rootName = character.rigType === "R15" ? "LowerTorso" : "Torso";
+          const rootKey = bodyPoseKey("HumanoidRootPart", rootName);
+          const rootPose = pose.get(rootKey);
+          if (rootPose) {
+            pose.set(rootKey, {
+              ...rootPose,
+              position: { ...rootPose.position, x: 0, z: 0 },
+            });
+          }
+        }
+        character.applyPose(pose);
+        for (const mesh of builtParts) {
+          const part = character.parts.get(mesh.name);
+          if (part) applyMatrix4ToObject(mesh, cframeToMatrix4(part.worldCFrame));
+        }
+        builtAccessories.forEach((mesh, index) => {
+          applyMatrix4ToObject(mesh, cframeToMatrix4(character.accessories[index].worldCFrame));
+        });
+        if (!clip.loop && elapsed >= clip.duration) finished = true;
+        return !finished;
+      },
+    };
+  };
+  const animation =
+    bodyAnimation && !bodyAnimation.unsupportedInterpolation &&
+      bodyAnimation.duration > 0 && bodyAnimation.tracks.size > 0
+      ? makePlayer(bodyAnimation, false)
+      : null;
+
   return {
     character,
     root,
@@ -543,6 +623,61 @@ export async function syncCharacterToThree(params: {
     },
     loadedItems,
     warnings: [...character.warnings],
-    dispose: disposeAll,
+    animation,
+    createAnimationPlayer(clip) {
+      return makePlayer(clip, true);
+    },
+    async loadAnimation(assetId, options) {
+      if (disposed) throw new Error("Cannot animate a disposed avatar");
+      if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (!loadBodyAnimation) {
+        return {
+          status: "error",
+          assetId,
+          reason: "unavailable",
+          message: "Animation loading is unavailable for this avatar.",
+        };
+      }
+
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+      disposalController.signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const result = await loadBodyAnimation(assetId, {
+          motion: options?.motion,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (result.status === "error") return result;
+        const warnings = [...result.warnings];
+        const gearShoulder = character.rigType === "R15"
+          ? bodyPoseKey("UpperTorso", "RightUpperArm")
+          : bodyPoseKey("Torso", "Right Arm");
+        if (
+          character.accessories.some((accessory) => accessory.accessoryKind === "gear") &&
+          result.animation.tracks.has(gearShoulder)
+        ) {
+          warnings.push("The right shoulder remains in its gear-holding pose; the body preview is partial.");
+        }
+        return {
+          status: warnings.length ? "partial" : result.status,
+          assetId: result.assetId,
+          resolvedAssetId: result.resolvedAssetId,
+          player: makePlayer(result.animation, true),
+          warnings,
+        };
+      } finally {
+        options?.signal?.removeEventListener("abort", onAbort);
+        disposalController.signal.removeEventListener("abort", onAbort);
+      }
+    },
+    dispose() {
+      if (!disposed) {
+        disposed = true;
+        disposalController.abort();
+        disposeAll();
+      }
+    },
   };
 }

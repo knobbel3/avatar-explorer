@@ -9,7 +9,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { Loader2, Pause, Play, RotateCcw } from "lucide-react";
+import { AlertTriangle, Loader2, Pause, Play, RotateCcw } from "lucide-react";
 import type {
   AssetUrlResolver,
   Roblox3DLightingMode,
@@ -33,6 +33,8 @@ export interface Roblox3DViewportProps {
   loading?: boolean;
   /** External error state to display instead of rendering. */
   error?: string | null;
+  /** Non-fatal warnings for a displayed scene. */
+  warnings?: string[];
   /** Lighting rig preset matching Roblox Thumbnails3d.js ("static" default, or "dynamic"). */
   lightingMode?: Roblox3DLightingMode;
   /** Initial turntable rotation state. */
@@ -72,6 +74,7 @@ export const Roblox3DViewport = forwardRef<Roblox3DViewportHandle, Roblox3DViewp
       scene,
       loading = false,
       error = null,
+      warnings = [],
       lightingMode = "static",
       defaultAutoRotate = true,
       autoRotateSpeed = 2,
@@ -237,6 +240,17 @@ export const Roblox3DViewport = forwardRef<Roblox3DViewportHandle, Roblox3DViewp
               <p>{activeError}</p>
             </div>
           ))}
+
+        {isReady && warnings.length > 0 && (
+          <details className="viewer-3d-warning">
+            <summary>
+              <AlertTriangle size={12} />
+              <span>{warnings[0]}</span>
+              {warnings.length > 1 && <span>+{warnings.length - 1}</span>}
+            </summary>
+            <ul>{warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+          </details>
+        )}
 
         {isReady && showControls && (
           <div className="viewer-3d-controls">

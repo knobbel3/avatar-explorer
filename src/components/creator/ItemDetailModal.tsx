@@ -21,9 +21,11 @@ import {
   formatCatalogPriceLabel,
   getCachedItemSummary,
   getCachedRecommendations,
+  isCatalogAnimationPack,
   setCachedItemSummary,
   setCachedRecommendations,
 } from "@/lib/catalog-taxonomy";
+import { isAnimationAsset } from "@/lib/outfit-utils";
 import type {
   CatalogBundleAssetItem,
   CatalogItemSummaryResponse,
@@ -37,6 +39,7 @@ export interface ItemDetailTarget {
   id: number;
   itemType: "Asset" | "Bundle";
   initialData?: Partial<CatalogItemSummaryResponse>;
+  requireAssetType?: boolean;
 }
 
 interface ItemDetailModalProps {
@@ -72,6 +75,13 @@ function buildEntryFromSummary(
       ...(summary?.bundle ? { bundle: summary.bundle } : {}),
     },
   };
+}
+
+function hasKnownPartType(part: CatalogBundleAssetItem): boolean {
+  return (
+    (Number.isInteger(part.assetTypeId) && (part.assetTypeId ?? 0) > 0) ||
+    (Boolean(part.assetType) && part.assetType !== "Asset" && part.assetType !== "Accessory")
+  );
 }
 
 export function ItemDetailModal({
@@ -144,6 +154,9 @@ export function ItemDetailModal({
             ...(typeof current.initialData.assetTypeId === "number"
               ? { assetTypeId: current.initialData.assetTypeId }
               : {}),
+            ...(typeof current.initialData.bundleTypeId === "number"
+              ? { bundleTypeId: current.initialData.bundleTypeId }
+              : {}),
             description: current.initialData.description ?? null,
             creatorName: current.initialData.creatorName ?? null,
             creatorType: current.initialData.creatorType ?? null,
@@ -163,6 +176,7 @@ export function ItemDetailModal({
             ...(current.initialData.bundleItems
               ? { bundleItems: current.initialData.bundleItems }
               : {}),
+            ...(current.initialData.bundle ? { bundle: current.initialData.bundle } : {}),
           }
         : null);
 
@@ -244,21 +258,46 @@ export function ItemDetailModal({
     setStack((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
   }, []);
 
-  const bundleWearables: CatalogBundleAssetItem[] = useMemo(
+  const bundleItems: CatalogBundleAssetItem[] = useMemo(
     () => summary?.bundleItems || [],
     [summary?.bundleItems]
   );
+  const animationPack =
+    current?.itemType === "Bundle" &&
+    ((summary?.bundleTypeId ?? current.initialData?.bundleTypeId) === 2 ||
+      isCatalogAnimationPack(summary?.assetType || current.initialData?.assetType || ""));
+  const tryableBundleItems = useMemo(
+    () => (animationPack ? bundleItems.filter(hasKnownPartType) : bundleItems),
+    [animationPack, bundleItems]
+  );
+  const hasUntypedPackItems = animationPack && tryableBundleItems.length < bundleItems.length;
+  const hasIncompletePack = animationPack && (hasUntypedPackItems || Boolean(error));
 
   const isWearingAsset = current?.itemType === "Asset" && equippedAssetIds.has(current.id);
   const allBundlePartsEquipped =
     current?.itemType === "Bundle" &&
-    bundleWearables.length > 0 &&
-    bundleWearables.every((b) => equippedAssetIds.has(b.id));
+    tryableBundleItems.length > 0 &&
+    tryableBundleItems.every((b) => equippedAssetIds.has(b.id));
 
   if (!current) return null;
 
   const displayName = summary?.name || current.initialData?.name || `${current.itemType} #${current.id}`;
   const displayType = summary?.assetType || current.initialData?.assetType || current.itemType;
+  const animationAsset =
+    current.itemType === "Asset" &&
+    isAnimationAsset({
+      assetType: displayType,
+      assetTypeId: summary?.assetTypeId ?? current.initialData?.assetTypeId,
+    });
+  const assetTypeUnavailable =
+    current.itemType === "Asset" &&
+    current.requireAssetType === true &&
+    !hasKnownPartType({
+      id: current.id,
+      name: displayName,
+      assetType: displayType,
+      assetTypeId: summary?.assetTypeId ?? current.initialData?.assetTypeId,
+    });
   const displayThumb = summary?.thumbnailUrl ?? current.initialData?.thumbnailUrl ?? null;
   const displayCreator = summary?.creatorName ?? current.initialData?.creatorName ?? null;
   const displayCreatorType = summary?.creatorType ?? current.initialData?.creatorType ?? null;
@@ -295,16 +334,16 @@ export function ItemDetailModal({
       return;
     }
 
-    if (bundleWearables.length === 0) return;
+    if (tryableBundleItems.length === 0) return;
     const bundleMeta = summary?.bundle || {
       id: current.id,
       name: displayName,
-      price: summary?.price ?? null,
-      isOffSale: summary?.isOffSale ?? null,
+      price: summary?.price ?? current.initialData?.price ?? null,
+      isOffSale: summary?.isOffSale ?? current.initialData?.isOffSale ?? null,
     };
     const now = Date.now();
     onTryBundleAll(
-      bundleWearables.map((w) => ({
+      tryableBundleItems.map((w) => ({
         assetId: w.id,
         assetType: w.assetType || "Accessory",
         ...(typeof w.assetTypeId === "number" ? { assetTypeId: w.assetTypeId } : {}),
@@ -312,7 +351,7 @@ export function ItemDetailModal({
           name: w.name,
           creatorName: displayCreator,
           price: null,
-          isOffSale: true,
+          isOffSale: animationPack ? null : true,
           thumbnailUrl: w.thumbnailUrl ?? displayThumb,
           priceCheckedAt: now,
           bundle: bundleMeta,
@@ -398,7 +437,7 @@ export function ItemDetailModal({
                     assetType={displayType}
                     assetTypeId={summary?.assetTypeId ?? current.initialData?.assetTypeId}
                     bundleOutfitId={summary?.bundleOutfitId}
-                    bundleItems={bundleWearables}
+                    bundleItems={tryableBundleItems}
                     authNonce={authNonce}
                     onRequireAuth={onRequireAuth}
                     onFallback2D={() => setPreviewMode("2d")}
@@ -503,21 +542,30 @@ export function ItemDetailModal({
                   <button
                     type="button"
                     className={`pill-btn ${isWearingAsset ? "active" : "primary"}`}
+                    disabled={assetTypeUnavailable}
                     onClick={handlePrimaryTry}
                   >
                     {isWearingAsset ? <Check size={14} /> : <Sparkles size={14} />}
-                    <span>{isWearingAsset ? "Wearing" : "Try On"}</span>
+                    <span>
+                      {isWearingAsset
+                        ? animationAsset ? "Equipped" : "Wearing"
+                        : animationAsset ? "Equip" : "Try On"}
+                    </span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     className={`pill-btn ${allBundlePartsEquipped ? "active" : "primary"}`}
-                    disabled={loading && bundleWearables.length === 0}
+                    disabled={tryableBundleItems.length === 0 || (animationPack && loading)}
                     onClick={handlePrimaryTry}
                   >
                     {allBundlePartsEquipped ? <Check size={14} /> : <Package size={14} />}
                     <span>
-                      {allBundlePartsEquipped ? "Remove Bundle" : "Wear Full Bundle"}
+                      {animationPack
+                        ? allBundlePartsEquipped
+                          ? hasIncompletePack ? "Remove Available Motions" : "Remove Animation Pack"
+                          : hasIncompletePack ? "Equip Available Motions" : "Equip Animation Pack"
+                        : allBundlePartsEquipped ? "Remove Bundle" : "Wear Full Bundle"}
                     </span>
                   </button>
                 )}
@@ -560,6 +608,9 @@ export function ItemDetailModal({
                   {error}
                 </div>
               )}
+              {assetTypeUnavailable && (
+                <p className="oc-scale-note">This motion cannot be equipped until its asset type is available.</p>
+              )}
 
               <div className="item-detail-desc-wrap">
                 <div className="oc-group-label" style={{ marginBottom: 4 }}>
@@ -580,30 +631,44 @@ export function ItemDetailModal({
           {current.itemType === "Bundle" && (
             <section className="item-detail-section">
               <div className="item-detail-section-head">
-                <h3>Included Items ({bundleWearables.length})</h3>
+                <h3>Included Items ({bundleItems.length})</h3>
                 <span className="oc-scale-note">
-                  Try individual pieces without wearing the whole bundle.
+                  {animationPack
+                    ? "Equip individual motions without applying the whole pack."
+                    : "Try individual pieces without wearing the whole bundle."}
                 </span>
               </div>
 
-              {loading && bundleWearables.length === 0 ? (
+              {hasUntypedPackItems && (
+                <p className="oc-scale-note">
+                  Some motions cannot be equipped because Roblox did not provide their asset types.
+                </p>
+              )}
+              {animationPack && error && bundleItems.length > 0 && (
+                <p className="oc-scale-note">
+                  Full pack details are unavailable; only the listed typed items can be equipped.
+                </p>
+              )}
+              {loading && bundleItems.length === 0 ? (
                 <div className="item-detail-loading-row">
                   <Loader2 size={13} className="spin" />
                   <span>Loading bundle pieces…</span>
                 </div>
-              ) : bundleWearables.length === 0 ? (
-                <p className="oc-scale-note">No wearable items found inside this bundle.</p>
+              ) : bundleItems.length === 0 ? (
+                <p className="oc-scale-note">No supported items found inside this bundle.</p>
               ) : (
                 <div className="item-detail-bundle-list">
-                  {bundleWearables.map((part) => {
+                  {bundleItems.map((part) => {
                     const wearingPart = equippedAssetIds.has(part.id);
+                    const animationPart = isAnimationAsset(part);
+                    const partTypeUnavailable = animationPack && !hasKnownPartType(part);
                     const partKey = `Asset:${part.id}`;
                     const partSaved = wardrobeMap.has(partKey);
                     const bundleMeta = summary?.bundle || {
                       id: current.id,
                       name: displayName,
-                      price: summary?.price ?? null,
-                      isOffSale: summary?.isOffSale ?? null,
+                      price: summary?.price ?? current.initialData?.price ?? null,
+                      isOffSale: summary?.isOffSale ?? current.initialData?.isOffSale ?? null,
                     };
 
                     return (
@@ -615,6 +680,7 @@ export function ItemDetailModal({
                             pushTarget({
                               id: part.id,
                               itemType: "Asset",
+                              requireAssetType: animationPack,
                               initialData: {
                                 name: part.name,
                                 assetType: part.assetType,
@@ -643,6 +709,8 @@ export function ItemDetailModal({
                           <button
                             type="button"
                             className={`chip-btn ${wearingPart ? "active" : ""}`}
+                            disabled={partTypeUnavailable}
+                            title={partTypeUnavailable ? "Asset type unavailable" : undefined}
                             onClick={() =>
                               onTryAsset({
                                 assetId: part.id,
@@ -654,7 +722,7 @@ export function ItemDetailModal({
                                   name: part.name,
                                   creatorName: displayCreator,
                                   price: null,
-                                  isOffSale: true,
+                                  isOffSale: animationPack ? null : true,
                                   thumbnailUrl: part.thumbnailUrl ?? displayThumb,
                                   priceCheckedAt: Date.now(),
                                   bundle: bundleMeta,
@@ -663,7 +731,11 @@ export function ItemDetailModal({
                             }
                           >
                             {wearingPart ? <Check size={11} /> : <Sparkles size={11} />}
-                            <span>{wearingPart ? "Wearing" : "Try"}</span>
+                            <span>
+                              {wearingPart
+                                ? animationPart ? "Equipped" : "Wearing"
+                                : animationPart ? "Equip" : "Try"}
+                            </span>
                           </button>
 
                           <button
@@ -675,6 +747,7 @@ export function ItemDetailModal({
                               pushTarget({
                                 id: part.id,
                                 itemType: "Asset",
+                                requireAssetType: animationPack,
                                 initialData: {
                                   name: part.name,
                                   assetType: part.assetType,
@@ -702,7 +775,7 @@ export function ItemDetailModal({
                                 assetType: part.assetType,
                                 creatorName: displayCreator,
                                 price: null,
-                                isOffSale: true,
+                                isOffSale: animationPack ? null : true,
                                 thumbnailUrl: part.thumbnailUrl ?? displayThumb,
                                 catalogUrl: `https://www.roblox.com/catalog/${part.id}`,
                               })
@@ -737,6 +810,7 @@ export function ItemDetailModal({
                 {recs.map((rec) => {
                   const recWearing =
                     rec.itemType === "Asset" && equippedAssetIds.has(rec.id);
+                  const recAnimation = rec.itemType === "Asset" && isAnimationAsset(rec);
                   const recPrice = formatCatalogPriceLabel({
                     price: rec.price,
                     isOffSale: rec.isOffSale,
@@ -757,6 +831,7 @@ export function ItemDetailModal({
                               name: rec.name,
                               assetType: rec.assetType,
                               assetTypeId: rec.assetTypeId,
+                              bundleTypeId: rec.bundleTypeId,
                               description: rec.description,
                               creatorName: rec.creatorName,
                               creatorType: rec.creatorType,
@@ -808,7 +883,11 @@ export function ItemDetailModal({
                           }
                         >
                           {recWearing ? <Check size={10} /> : <Sparkles size={10} />}
-                          <span>{recWearing ? "Wearing" : "Try"}</span>
+                          <span>
+                            {recWearing
+                              ? recAnimation ? "Equipped" : "Wearing"
+                              : recAnimation ? "Equip" : "Try"}
+                          </span>
                         </button>
                       )}
                     </div>

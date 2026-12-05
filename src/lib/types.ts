@@ -193,6 +193,7 @@ export interface OutfitEmoteEntry {
   assetId: number;
   assetName?: string;
   position: number;
+  cached?: OutfitAssetEntry["cached"];
 }
 
 export interface OutfitAssetEntry {
@@ -351,6 +352,7 @@ export interface CatalogItemSummaryResponse {
   key: string;
   id: number;
   itemType: "Asset" | "Bundle";
+  bundleTypeId?: number;
   name: string;
   assetType: string;
   assetTypeId?: number;
@@ -377,6 +379,7 @@ export interface CatalogSearchItem {
   key: string; // "Asset:<id>" | "Bundle:<id>"
   id: number;
   itemType: "Asset" | "Bundle";
+  bundleTypeId?: number;
   name: string;
   assetType: string;
   assetTypeId?: number;

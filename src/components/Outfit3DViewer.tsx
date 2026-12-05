@@ -84,6 +84,7 @@ export function Outfit3DViewer({
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsCookie, setNeedsCookie] = useState(false);
+  const [warnings, setWarnings] = useState<string[]>([]);
 
   const composedRef = useRef<ComposedAvatarResult | null>(null);
 
@@ -98,6 +99,7 @@ export function Outfit3DViewer({
       }
     };
 
+    setWarnings([]);
     if (engine === "local") {
       cleanupComposed();
       setScene(null);
@@ -110,13 +112,17 @@ export function Outfit3DViewer({
           const { composeOutfitAvatar } = await import("@/lib/roblox-3d/composer");
           if (cancelled || controller.signal.aborted) return;
 
-          const composed = await composeOutfitAvatar(recipe, { signal: controller.signal });
+          const composed = await composeOutfitAvatar(recipe, {
+            signal: controller.signal,
+            cacheScope: String(authNonce),
+          });
           if (cancelled || controller.signal.aborted) {
             composed.dispose();
             return;
           }
 
           composedRef.current = composed;
+          setWarnings(composed.warnings);
           setScene({
             object: composed.root,
             aabb: composed.aabb,
@@ -207,6 +213,7 @@ export function Outfit3DViewer({
       scene={scene}
       loading={fetching}
       error={errorMsg}
+      warnings={warnings}
       loadingLabel={engine === "local" ? "Composing local 3D rig..." : "Rendering 3D outfit..."}
       lightingMode={lightingMode}
       defaultAutoRotate={defaultAutoRotate}

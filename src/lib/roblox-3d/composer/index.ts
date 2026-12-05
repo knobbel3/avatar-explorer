@@ -1,4 +1,15 @@
-export { composeOutfitAvatar, composeSingleAsset } from "./rig-builder";
+export {
+  composeOutfitAvatar,
+  composeSingleAsset,
+  loadBodyAnimation,
+  type LoadBodyAnimationOptions,
+} from "./rig-builder";
+export type {
+  BodyAnimation,
+  BodyAnimationFailureReason,
+  BodyAnimationLoadResult,
+  BodyMotion,
+} from "./body-animation";
 export {
   buildCompositeAvatarTextures,
   createBeveledR6PartGeometry,
@@ -52,7 +63,10 @@ export { isRbxmBinary, parseRbxm } from "./rbxm-parser";
 export { isRbxmxXml, parseRbxmx } from "./rbxmx-parser";
 export { parseRobloxMesh, type ParsedRobloxMesh } from "./roblox-mesh-parser";
 export type {
+  AnimatableComposedAvatarResult,
+  AvatarAnimationLoadResult,
   AvatarPartScaleType,
+  BodyAnimationPlayer,
   ComposedAvatarResult,
   CompositeSlot,
   RbxCFrame,

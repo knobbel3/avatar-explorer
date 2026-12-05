@@ -1692,6 +1692,45 @@ kbd {
   color: #fca5a5;
 }
 
+.viewer-3d-warning {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 3;
+  max-width: min(280px, calc(100% - 24px));
+  padding: 4px 9px;
+  border: 1px solid rgba(253, 230, 138, 0.28);
+  border-radius: 7px;
+  background: rgba(9, 10, 13, 0.68);
+  color: #fde68a;
+  font-size: 0.7rem;
+}
+
+.viewer-3d-warning summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.viewer-3d-warning summary::-webkit-details-marker {
+  display: none;
+}
+
+.viewer-3d-warning summary span:first-of-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer-3d-warning ul {
+  max-height: 120px;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
 .viewer-3d-controls,
 .stage-2d-controls {
   position: absolute;
@@ -4339,6 +4378,21 @@ kbd {
   text-overflow: ellipsis;
 }
 
+.oc-stage-animation-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  padding: 0 7px;
+  font-size: 0.7rem;
+  line-height: normal;
+}
+
+.oc-stage-animation-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
 /* Right Inspector Pane */
 .oc-wearing-summary {
   display: flex;
@@ -4642,6 +4696,66 @@ kbd {
   flex-direction: column;
   gap: 6px;
   margin-top: 4px;
+}
+
+.oc-emote-chooser-backdrop {
+  z-index: 80;
+}
+
+.oc-emote-chooser {
+  width: min(460px, 100%);
+  gap: 12px;
+  padding: 18px;
+}
+
+.oc-emote-chooser h2,
+.oc-emote-chooser p {
+  margin: 0;
+}
+
+.oc-emote-chooser h2 {
+  font-size: 1rem;
+}
+
+.oc-emote-chooser p {
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.oc-emote-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.oc-emote-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.oc-emote-choice:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.oc-emote-choice span {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.oc-emote-choice:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .oc-wearing-item.selected {

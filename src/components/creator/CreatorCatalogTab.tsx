@@ -20,6 +20,8 @@ import { useStudio } from "@/components/StudioProvider";
 import {
   CATALOG_SORT_OPTIONS,
   DEFAULT_CATALOG_PARENTS,
+  MOTION_ASSETS_FILTER_ID,
+  catalogTypeFilterParams,
   formatCatalogPriceLabel,
   getCachedCatalogSearch,
   mergeLiveTaxonomyWithDefaults,
@@ -27,7 +29,7 @@ import {
   type CatalogParentCategorySpec,
   type CatalogSubFilterSpec,
 } from "@/lib/catalog-taxonomy";
-import { parseCatalogInput } from "@/lib/outfit-utils";
+import { isAnimationAsset, parseCatalogInput } from "@/lib/outfit-utils";
 import type {
   CatalogItemSummaryResponse,
   CatalogSearchItem,
@@ -152,20 +154,7 @@ export function CreatorCatalogTab({
   const effectiveMaxPrice = freeOnly ? 0 : maxPrice;
 
   const queryParamsString = useMemo(() => {
-    const qs = new URLSearchParams();
-    const hasAssetTypes = Boolean(activeSubFilter?.assetTypeIds?.length);
-    const hasBundleTypes = Boolean(activeSubFilter?.bundleTypeIds?.length);
-
-    if (hasAssetTypes || hasBundleTypes) {
-      for (const aid of activeSubFilter?.assetTypeIds || []) {
-        qs.append("assetTypeIds", String(aid));
-      }
-      for (const bid of activeSubFilter?.bundleTypeIds || []) {
-        qs.append("bundleTypeIds", String(bid));
-      }
-    } else {
-      qs.set("taxonomy", activeSubFilter?.taxonomy || activeParent.taxonomy);
-    }
+    const qs = catalogTypeFilterParams(activeParent, activeSubFilter);
 
     if (submittedKeyword) qs.set("q", submittedKeyword);
     qs.set("sortType", String(sortType));
@@ -184,7 +173,7 @@ export function CreatorCatalogTab({
     qs.set("limit", "60");
     return qs.toString();
   }, [
-    activeParent.taxonomy,
+    activeParent,
     activeSubFilter,
     creatorFilter,
     effectiveMaxPrice,
@@ -199,6 +188,7 @@ export function CreatorCatalogTab({
     async (opts: { cursor?: string | null; append?: boolean; bypassCache?: boolean } = {}) => {
       const append = Boolean(opts.append && opts.cursor);
       const cacheKey = `${authNonce}|${queryParamsString}|cursor=${opts.cursor || ""}`;
+      const seq = ++reqSeqRef.current;
 
       if (!append && !opts.bypassCache) {
         const cached = getCachedCatalogSearch(cacheKey);
@@ -208,11 +198,11 @@ export function CreatorCatalogTab({
           setErrorMsg(null);
           setRateLimitWait(0);
           setLoading(false);
+          setLoadingMore(false);
           return;
         }
       }
 
-      const seq = ++reqSeqRef.current;
       if (append) {
         setLoadingMore(true);
       } else {
@@ -336,6 +326,7 @@ export function CreatorCatalogTab({
         initialData: {
           name: item.name,
           assetType: item.assetType,
+          bundleTypeId: item.bundleTypeId,
           description: item.description,
           creatorName: item.creatorName,
           creatorType: item.creatorType,
@@ -547,7 +538,10 @@ export function CreatorCatalogTab({
                 role="tab"
                 aria-selected={active}
                 className={`creator-sub-pill ${active ? "active" : ""}`}
-                onClick={() => setSubFilterId(sub.id)}
+                onClick={() => {
+                  setSubFilterId(sub.id);
+                  if (sub.id === MOTION_ASSETS_FILTER_ID) setIncludeOffSale(true);
+                }}
               >
                 {sub.label}
               </button>
@@ -625,6 +619,7 @@ export function CreatorCatalogTab({
               {items.map((item) => {
                 const isBundle = item.itemType === "Bundle";
                 const wearing = !isBundle && equippedAssetIds.has(item.id);
+                const isAnimation = !isBundle && isAnimationAsset(item);
                 const saved = wardrobeMap.has(item.key);
                 const priceLabel = formatCatalogPriceLabel({
                   price: item.price,
@@ -650,6 +645,7 @@ export function CreatorCatalogTab({
                             name: item.name,
                             assetType: item.assetType,
                             assetTypeId: item.assetTypeId,
+                            bundleTypeId: item.bundleTypeId,
                             description: item.description,
                             creatorName: item.creatorName,
                             creatorType: item.creatorType,
@@ -674,7 +670,10 @@ export function CreatorCatalogTab({
                         )}
 
                         {wearing && (
-                          <span className="oc-acc-wearing-badge" title="Currently worn">
+                          <span
+                            className="oc-acc-wearing-badge"
+                            title={isAnimation ? "Currently equipped" : "Currently worn"}
+                          >
                             <Check size={11} />
                           </span>
                         )}
@@ -743,6 +742,7 @@ export function CreatorCatalogTab({
                               name: item.name,
                               assetType: item.assetType,
                               assetTypeId: item.assetTypeId,
+                              bundleTypeId: item.bundleTypeId,
                               description: item.description,
                               creatorName: item.creatorName,
                               creatorType: item.creatorType,
@@ -777,12 +777,12 @@ export function CreatorCatalogTab({
                         ) : wearing ? (
                           <>
                             <Check size={11} />
-                            <span>Wearing</span>
+                            <span>{isAnimation ? "Equipped" : "Wearing"}</span>
                           </>
                         ) : (
                           <>
                             <Sparkles size={11} />
-                            <span>Try</span>
+                            <span>{isAnimation ? "Equip" : "Try"}</span>
                           </>
                         )}
                       </button>
@@ -791,27 +791,26 @@ export function CreatorCatalogTab({
                 );
               })}
             </div>
-
-            {nextCursor && (
-              <div className="creator-catalog-more">
-                <button
-                  type="button"
-                  className="pill-btn"
-                  disabled={loadingMore}
-                  onClick={() => void runSearch({ cursor: nextCursor, append: true })}
-                >
-                  {loadingMore ? (
-                    <>
-                      <Loader2 size={13} className="spin" />
-                      <span>Loading more…</span>
-                    </>
-                  ) : (
-                    <span>Load More Items</span>
-                  )}
-                </button>
-              </div>
-            )}
           </>
+        )}
+        {nextCursor && !loading && (
+          <div className="creator-catalog-more">
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={loadingMore}
+              onClick={() => void runSearch({ cursor: nextCursor, append: true })}
+            >
+              {loadingMore ? (
+                <>
+                  <Loader2 size={13} className="spin" />
+                  <span>Loading more…</span>
+                </>
+              ) : (
+                <span>Load More Items</span>
+              )}
+            </button>
+          </div>
         )}
       </div>
 

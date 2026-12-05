@@ -43,6 +43,7 @@ export interface OutfitCreatorStageHandle {
   captureThumbnail(mode: "front-auto" | "custom-angle"): string | null;
   setCameraPreset(preset: CameraPresetKey): void;
   resetCamera(): void;
+  previewAnimation(assetId: number, label: string, assetType: string): void;
 }
 
 interface OutfitCreatorStageProps {
@@ -54,6 +55,7 @@ interface OutfitCreatorStageProps {
   authNonce?: number;
   onToggleExpand?: () => void;
   onRequireAuth?: () => void;
+  onPlaybackNotice?: (message: string) => void;
   onCaptureCustomAngle?: (dataUrl: string) => void;
   onClearCustomAngle?: () => void;
 }
@@ -64,7 +66,52 @@ interface ActiveStageModel {
   hasEmissive: boolean;
   loadedItems: number;
   warnings: string[];
+  animation: ComposedAvatarResult["animation"];
+  defaultAnimation: ComposedAvatarResult["animation"];
+  animationAssetId: number | null;
+  loadAnimation?: ComposedAvatarResult["loadAnimation"];
   dispose(): void;
+}
+
+type PreviewMotion = "idle" | "walk" | "run" | "jump" | "fall" | "climb" | "swim" | "emote";
+
+interface AnimationSelection {
+  assetId: number | null;
+  label: string;
+  motion?: PreviewMotion;
+}
+
+interface AnimationRequest {
+  selection: AnimationSelection;
+  recipe: OutfitRecipe;
+  authNonce: number;
+  retryNonce: number;
+}
+
+interface ActiveModelContext {
+  model: ActiveStageModel;
+  recipe: OutfitRecipe;
+  engine: StageRenderEngine;
+  authNonce: number;
+  retryNonce: number;
+  generation: number;
+}
+
+const DEFAULT_ANIMATION: AnimationSelection = { assetId: null, label: "idle animation", motion: "idle" };
+
+function animationMotion(assetType: string): PreviewMotion | undefined {
+  switch (assetType.toLowerCase().replace(/[\s_-]+/g, "")) {
+    case "idleanimation": return "idle";
+    case "walkanimation": return "walk";
+    case "runanimation": return "run";
+    case "jumpanimation": return "jump";
+    case "fallanimation": return "fall";
+    case "climbanimation": return "climb";
+    case "swimanimation": return "swim";
+    case "emote":
+    case "emoteanimation": return "emote";
+    default: return undefined;
+  }
 }
 
 interface RuntimeEngine {
@@ -197,6 +244,9 @@ async function loadRobloxManifestModel(
     hasEmissive: parsedModel.hasEmissive,
     loadedItems: meshCount,
     warnings: [],
+    animation: null,
+    defaultAnimation: null,
+    animationAssetId: null,
     dispose() {
       parsedModel.dispose();
     },
@@ -293,6 +343,7 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
       authNonce = 0,
       onToggleExpand,
       onRequireAuth,
+      onPlaybackNotice,
       onCaptureCustomAngle,
       onClearCustomAngle,
     },
@@ -304,15 +355,33 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
     const [engine, setEngine] = useState<StageRenderEngine>("local");
     const [lightingMode, setLightingMode] = useState<Roblox3DLightingMode>("static");
     const [autoRotate, setAutoRotate] = useState(false);
+    const [animationPlaying, setAnimationPlaying] = useState(false);
+    const [animationAvailable, setAnimationAvailable] = useState(false);
+    const [animationLoading, setAnimationLoading] = useState(false);
+    const [animationSelection, setAnimationSelection] = useState<AnimationSelection>(DEFAULT_ANIMATION);
+    const [animationRequest, setAnimationRequest] = useState<AnimationRequest | null>(null);
+    const [animationWarnings, setAnimationWarnings] = useState<string[]>([]);
+    const [modelVersion, setModelVersion] = useState(0);
     const [initialLoading, setInitialLoading] = useState(true);
     const [updating, setUpdating] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [needsAuth, setNeedsAuth] = useState(false);
     const [warnings, setWarnings] = useState<string[]>([]);
     const [loadedCount, setLoadedCount] = useState(0);
+    const [retryNonce, setRetryNonce] = useState(0);
 
     const autoRotateRef = useRef(autoRotate);
     autoRotateRef.current = autoRotate;
+    const engineRef = useRef(engine);
+    engineRef.current = engine;
+    const animationPlayingRef = useRef(animationPlaying);
+    animationPlayingRef.current = animationPlaying;
+    const animationSelectionRef = useRef(animationSelection);
+    animationSelectionRef.current = animationSelection;
+    const animationRequestRef = useRef<AnimationRequest | null>(null);
+    const animationAbortRef = useRef<AbortController | null>(null);
+    const activeModelContextRef = useRef<ActiveModelContext | null>(null);
+    const compositionGenerationRef = useRef(0);
     const lightingModeRef = useRef(lightingMode);
     lightingModeRef.current = lightingMode;
     const hasFramedOnceRef = useRef(false);
@@ -324,6 +393,87 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
         items: recipe.items.filter((i) => !hiddenAssetIds.has(i.assetId)),
       };
     }, [hiddenAssetIds, recipe]);
+    const currentContextRef = useRef({ recipe: visibleRecipe, authNonce, retryNonce });
+    currentContextRef.current = { recipe: visibleRecipe, authNonce, retryNonce };
+
+    const cancelAnimationRequest = useCallback(() => {
+      animationRequestRef.current = null;
+      animationAbortRef.current?.abort();
+      animationAbortRef.current = null;
+      setAnimationRequest(null);
+      setAnimationLoading(false);
+    }, []);
+
+    const requestAnimation = useCallback(
+      (selection: AnimationSelection) => {
+        cancelAnimationRequest();
+        animationSelectionRef.current = selection;
+        setAnimationSelection(selection);
+        setAnimationWarnings([]);
+        animationPlayingRef.current = false;
+        setAnimationPlaying(false);
+        const retryFailedLocal = engineRef.current === "local" && Boolean(errorMsg);
+        const request = {
+          selection,
+          recipe: visibleRecipe,
+          authNonce,
+          retryNonce: retryFailedLocal ? retryNonce + 1 : retryNonce,
+        };
+        animationRequestRef.current = request;
+        setAnimationRequest(request);
+        if (retryFailedLocal) setRetryNonce(request.retryNonce);
+        if (engineRef.current !== "local") {
+          engineRef.current = "local";
+          setEngine("local");
+          onPlaybackNotice?.("Switched to Local 3D to preview animation.");
+        }
+      },
+      [authNonce, cancelAnimationRequest, errorMsg, onPlaybackNotice, retryNonce, visibleRecipe]
+    );
+
+    const changeEngine = useCallback(
+      (next: StageRenderEngine) => {
+        if (engineRef.current === next) return;
+        cancelAnimationRequest();
+        animationPlayingRef.current = false;
+        setAnimationPlaying(false);
+        setAnimationWarnings([]);
+        engineRef.current = next;
+        setEngine(next);
+      },
+      [cancelAnimationRequest]
+    );
+
+    useEffect(() => {
+      const request = animationRequestRef.current;
+      if (
+        request &&
+        (request.recipe !== visibleRecipe ||
+          request.authNonce !== authNonce ||
+          request.retryNonce !== retryNonce)
+      ) {
+        cancelAnimationRequest();
+      }
+
+      const selection = animationSelectionRef.current;
+      if (
+        selection.assetId !== null &&
+        !visibleRecipe.items.some((item) => item.assetId === selection.assetId) &&
+        !(visibleRecipe.emotes || []).some((emote) => emote.assetId === selection.assetId)
+      ) {
+        animationSelectionRef.current = DEFAULT_ANIMATION;
+        setAnimationSelection(DEFAULT_ANIMATION);
+      }
+      setAnimationWarnings([]);
+    }, [authNonce, cancelAnimationRequest, retryNonce, visibleRecipe]);
+
+    useEffect(
+      () => () => {
+        animationRequestRef.current = null;
+        animationAbortRef.current?.abort();
+      },
+      []
+    );
 
     const applyFraming = useCallback((preset: CameraPresetKey) => {
       const rt = runtimeRef.current;
@@ -405,8 +555,15 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
         captureThumbnail,
         setCameraPreset: applyFraming,
         resetCamera: () => applyFraming("full"),
+        previewAnimation: (assetId, label, assetType) => {
+          if (!Number.isFinite(assetId) || assetId <= 0) {
+            setAnimationWarnings(["This animation has an invalid asset ID."]);
+            return;
+          }
+          requestAnimation({ assetId, label, motion: animationMotion(assetType) });
+        },
       }),
-      [applyFraming, captureThumbnail]
+      [applyFraming, captureThumbnail, requestAnimation]
     );
 
     // Mount single persistent WebGLRenderer + OrbitControls + lighting rig
@@ -493,8 +650,25 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
       const resizeObserver = new ResizeObserver(scheduleResize);
       resizeObserver.observe(container);
 
-      const renderLoop = () => {
+      let lastFrameTime: number | null = null;
+      let wasAnimating = false;
+      const handleVisibilityChange = () => {
+        lastFrameTime = null;
+      };
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+      const renderLoop = (now: number) => {
         if (disposed) return;
+        const deltaSeconds = lastFrameTime === null ? 0 : Math.max(0, (now - lastFrameTime) / 1000);
+        lastFrameTime = now;
+        const isAnimating =
+          !document.hidden && animationPlayingRef.current && Boolean(rt.activeModel?.animation);
+        if (isAnimating && rt.activeModel?.animation) {
+          if (!rt.activeModel.animation.advance(wasAnimating ? deltaSeconds : 0)) {
+            animationPlayingRef.current = false;
+            setAnimationPlaying(false);
+          }
+        }
+        wasAnimating = isAnimating && animationPlayingRef.current;
         controls.update();
         if (rt.emissionComposer) {
           rt.emissionComposer.render(renderer, scene, camera);
@@ -503,15 +677,17 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
         }
         rafId = requestAnimationFrame(renderLoop);
       };
-      renderLoop();
+      rafId = requestAnimationFrame(renderLoop);
 
       return () => {
         disposed = true;
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
         hasFramedOnceRef.current = false;
         cancelAnimationFrame(rafId);
         cancelAnimationFrame(rafResizeId);
         resizeObserver.disconnect();
         rt.disposeRenderer();
+        activeModelContextRef.current = null;
         runtimeRef.current = null;
         if (renderer.domElement.parentNode === container) {
           container.removeChild(renderer.domElement);
@@ -536,8 +712,12 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
 
     // Re-compose avatar seamlessly inside the persistent WebGL scene whenever visibleRecipe or engine changes
     useEffect(() => {
+      const generation = ++compositionGenerationRef.current;
       const controller = new AbortController();
       let cancelled = false;
+      animationPlayingRef.current = false;
+      setAnimationPlaying(false);
+      setAnimationAvailable(false);
       let spinnerTimer: ReturnType<typeof setTimeout> | null = null;
       const delayMs = engine === "roblox" ? 350 : 50;
 
@@ -560,6 +740,7 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
             if (engine === "local") {
               const composed = await composeOutfitAvatar(visibleRecipe, {
                 signal: controller.signal,
+                cacheScope: String(authNonce),
               });
               nextModel = {
                 root: composed.root,
@@ -567,6 +748,10 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
                 hasEmissive: meshHasEmissive(composed.root),
                 loadedItems: composed.loadedItems,
                 warnings: composed.warnings,
+                animation: composed.animation,
+                defaultAnimation: composed.animation,
+                animationAssetId: null,
+                loadAnimation: composed.loadAnimation,
                 dispose: () => composed.dispose(),
               };
             } else {
@@ -631,6 +816,14 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
             }
 
             rt.activeModel = nextModel;
+            activeModelContextRef.current = {
+              model: nextModel,
+              recipe: visibleRecipe,
+              engine,
+              authNonce,
+              retryNonce,
+              generation,
+            };
             rt.scene.add(nextModel.root);
 
             if (nextModel.hasEmissive && !rt.emissionComposer) {
@@ -652,9 +845,22 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
 
             setLoadedCount(nextModel.loadedItems);
             setWarnings(nextModel.warnings);
+            setAnimationAvailable(Boolean(nextModel.animation));
+            setModelVersion((version) => version + 1);
           } catch (err) {
             if (cancelled || controller.signal.aborted) return;
-            setErrorMsg(err instanceof Error ? err.message : "Failed to compose 3D avatar");
+            const message = err instanceof Error ? err.message : "Failed to compose 3D avatar";
+            setErrorMsg(message);
+            const request = animationRequestRef.current;
+            if (
+              request &&
+              request.recipe === visibleRecipe &&
+              request.authNonce === authNonce &&
+              request.retryNonce === retryNonce
+            ) {
+              cancelAnimationRequest();
+              setAnimationWarnings([`Could not play ${request.selection.label}: ${message}`]);
+            }
           } finally {
             if (spinnerTimer) clearTimeout(spinnerTimer);
             if (!cancelled) {
@@ -671,7 +877,136 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
         if (spinnerTimer) clearTimeout(spinnerTimer);
         controller.abort();
       };
-    }, [visibleRecipe, engine, authNonce]);
+    }, [visibleRecipe, engine, authNonce, retryNonce, cancelAnimationRequest]);
+
+    useEffect(() => {
+      if (!animationRequest || engine !== "local") return;
+      const context = activeModelContextRef.current;
+      const model = runtimeRef.current?.activeModel;
+      if (
+        !context ||
+        !model ||
+        context.model !== model ||
+        context.engine !== "local" ||
+        context.generation !== compositionGenerationRef.current ||
+        context.recipe !== animationRequest.recipe ||
+        context.authNonce !== animationRequest.authNonce ||
+        context.retryNonce !== animationRequest.retryNonce
+      ) {
+        return;
+      }
+
+      const controller = new AbortController();
+      animationAbortRef.current = controller;
+      setAnimationLoading(true);
+      const isCurrent = () => {
+        const current = currentContextRef.current;
+        return (
+          !controller.signal.aborted &&
+          engineRef.current === "local" &&
+          animationRequestRef.current === animationRequest &&
+          runtimeRef.current?.activeModel === model &&
+          context.generation === compositionGenerationRef.current &&
+          current.recipe === animationRequest.recipe &&
+          current.authNonce === animationRequest.authNonce &&
+          current.retryNonce === animationRequest.retryNonce
+        );
+      };
+      const finish = () => {
+        if (!isCurrent()) return;
+        animationRequestRef.current = null;
+        setAnimationRequest(null);
+        setAnimationLoading(false);
+      };
+      const fail = (message: string) => {
+        if (!isCurrent()) return;
+        model.animation = null;
+        model.animationAssetId = animationRequest.selection.assetId;
+        setAnimationAvailable(false);
+        setAnimationWarnings([message]);
+        finish();
+      };
+
+      const assetId = animationRequest.selection.assetId;
+      if (assetId === null) {
+        if (!model.defaultAnimation) {
+          fail("The idle animation is unavailable.");
+        } else {
+          model.animation = model.defaultAnimation;
+          model.animationAssetId = null;
+          setAnimationAvailable(true);
+          animationPlayingRef.current = true;
+          setAnimationPlaying(true);
+          finish();
+        }
+      } else {
+        (async () => {
+          try {
+            if (!model.loadAnimation) {
+              fail("The Local 3D animation player is unavailable.");
+              return;
+            }
+            const result = await model.loadAnimation(assetId, {
+              signal: controller.signal,
+              motion: animationRequest.selection.motion,
+            });
+            if (!isCurrent()) return;
+            if (result.status === "error") {
+              fail(`Could not play ${animationRequest.selection.label}: ${result.message}`);
+              return;
+            }
+            model.animation = result.player;
+            model.animationAssetId = assetId;
+            setAnimationWarnings(result.warnings);
+            setAnimationAvailable(true);
+            animationPlayingRef.current = true;
+            setAnimationPlaying(true);
+            finish();
+          } catch (error) {
+            if (!isCurrent()) return;
+            fail(
+              `Could not play ${animationRequest.selection.label}: ${
+                error instanceof Error ? error.message : "Unknown animation error"
+              }`
+            );
+          }
+        })();
+      }
+
+      return () => {
+        controller.abort();
+        if (animationAbortRef.current === controller) animationAbortRef.current = null;
+      };
+    }, [animationRequest, engine, modelVersion]);
+
+    const toggleAnimation = () => {
+      if (animationRequestRef.current || animationLoading) {
+        cancelAnimationRequest();
+        return;
+      }
+      if (animationPlayingRef.current) {
+        animationPlayingRef.current = false;
+        setAnimationPlaying(false);
+        return;
+      }
+      const model = runtimeRef.current?.activeModel;
+      const context = activeModelContextRef.current;
+      if (
+        engineRef.current === "local" &&
+        model?.animation &&
+        context?.model === model &&
+        context.generation === compositionGenerationRef.current &&
+        context.recipe === visibleRecipe &&
+        context.authNonce === authNonce &&
+        context.retryNonce === retryNonce &&
+        model.animationAssetId === animationSelectionRef.current.assetId
+      ) {
+        animationPlayingRef.current = true;
+        setAnimationPlaying(true);
+      } else {
+        requestAnimation(animationSelectionRef.current);
+      }
+    };
 
     return (
       <div className="oc-stage-wrap">
@@ -773,6 +1108,44 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
             >
               <RotateCcw size={12} />
             </button>
+            <button
+              type="button"
+              className="stage-mini-btn oc-stage-animation-btn"
+              aria-label={
+                animationRequest || animationLoading
+                  ? "Cancel animation loading"
+                  : `${animationPlaying ? "Pause" : "Play"} ${animationSelection.label}`
+              }
+              title={
+                animationRequest || animationLoading
+                  ? "Cancel animation loading"
+                  : !animationAvailable && engine === "local" && animationSelection.assetId === null
+                    ? "Idle animation unavailable"
+                    : `${animationPlaying ? "Pause" : "Play"} ${animationSelection.label}`
+              }
+              disabled={
+                !animationRequest &&
+                !animationLoading &&
+                engine === "local" &&
+                !animationAvailable &&
+                animationSelection.assetId === null
+              }
+              onClick={toggleAnimation}
+            >
+              {animationLoading ? <Loader2 size={12} className="spin" /> : animationPlaying ? <Pause size={12} /> : <Play size={12} />}
+              <span>Animate</span>
+            </button>
+            {animationSelection.assetId !== null && (
+              <button
+                type="button"
+                className="stage-mini-btn oc-stage-animation-btn"
+                aria-label="Play idle animation"
+                title="Return to idle animation"
+                onClick={() => requestAnimation(DEFAULT_ANIMATION)}
+              >
+                Idle
+              </button>
+            )}
             <span className="viewer-3d-hint">
               Drag to orbit · Scroll to zoom
               {loadedCount > 0 ? ` · ${loadedCount} mesh${loadedCount === 1 ? "" : "es"}` : ""}
@@ -786,16 +1159,42 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
                 <span>{engine === "roblox" ? "Rendering Roblox 3D…" : "Updating…"}</span>
               </span>
             )}
-            {warnings.length > 0 && !updating && engine === "local" && (
-              <button
-                type="button"
-                className="oc-stage-warning clickable"
-                title={`${warnings.join("\n")}\nClick to switch to Roblox 3D`}
-                onClick={() => setEngine("roblox")}
+            {animationWarnings.length > 0 && !updating && engine === "local" && (
+              <span
+                className="oc-stage-warning"
+                role="status"
+                tabIndex={0}
+                aria-label={animationWarnings.join(" ")}
+                title={animationWarnings.join("\n")}
               >
                 <AlertTriangle size={12} />
-                <span>{warnings[0]}</span>
-              </button>
+                <span>{animationAvailable ? `Partial preview: ${animationWarnings[0]}` : animationWarnings[0]}</span>
+              </span>
+            )}
+            {warnings.length > 0 && !updating && engine === "local" && (
+              <>
+                <button
+                  type="button"
+                  className="oc-stage-warning clickable"
+                  title={`${warnings.join("\n")}\nClick to switch to Roblox 3D`}
+                  onClick={() => changeEngine("roblox")}
+                >
+                  <AlertTriangle size={12} />
+                  <span>{warnings[0]}</span>
+                </button>
+                {warnings.some((warning) =>
+                  /could not load|could not be loaded|was unavailable/i.test(warning)
+                ) && (
+                  <button
+                    type="button"
+                    className="oc-stage-pill"
+                    title="Retry loading unavailable Local 3D assets"
+                    onClick={() => setRetryNonce((nonce) => nonce + 1)}
+                  >
+                    Retry
+                  </button>
+                )}
+              </>
             )}
             <div className="oc-preset-group oc-stage-engine-toggle" role="tablist" aria-label="3D renderer engine">
               <button
@@ -804,7 +1203,7 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
                 aria-selected={engine === "roblox"}
                 className={`oc-stage-pill ${engine === "roblox" ? "active" : ""}`}
                 title="Roblox official 3D render (supports Layered Clothing cages)"
-                onClick={() => setEngine("roblox")}
+                onClick={() => changeEngine("roblox")}
               >
                 Roblox
               </button>
@@ -814,7 +1213,7 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
                 aria-selected={engine === "local"}
                 className={`oc-stage-pill ${engine === "local" ? "active" : ""}`}
                 title="Instant local 3D composer"
-                onClick={() => setEngine("local")}
+                onClick={() => changeEngine("local")}
               >
                 Local
               </button>
@@ -837,9 +1236,18 @@ export const OutfitCreatorStage = forwardRef<OutfitCreatorStageHandle, OutfitCre
                 <button
                   type="button"
                   className="pill-btn primary"
-                  onClick={() => setEngine("local")}
+                  onClick={() => changeEngine("local")}
                 >
                   Use Local 3D
+                </button>
+              )}
+              {engine === "local" && (
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => setRetryNonce((nonce) => nonce + 1)}
+                >
+                  Retry
                 </button>
               )}
               {needsAuth && onRequireAuth && (

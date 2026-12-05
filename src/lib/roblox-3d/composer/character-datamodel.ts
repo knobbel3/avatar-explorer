@@ -28,6 +28,7 @@ import {
   type RbxInstance,
   type RbxVec3,
 } from "./types";
+import { bodyPoseKey } from "./body-animation";
 
 export interface VirtualAttachment {
   name: string;
@@ -41,7 +42,7 @@ export interface VirtualSurfaceAppearance {
   normalMapId: number | null;
   roughnessMapId: number | null;
   metalnessMapId: number | null;
-  alphaMode: "overlay" | "tintmask" | "transparent";
+  alphaMode: "overlay" | "tintmask" | "transparent" | "opaque";
   colorHex: string | null;
 }
 
@@ -220,6 +221,7 @@ export class VirtualCharacterModel {
   accessories: VirtualAccessory[];
   hipHeight: number;
   warnings: string[];
+  private rootBaseCFrame = identityCFrame();
 
   constructor(description: VirtualHumanoidDescription) {
     this.rigType = description.rigType;
@@ -381,6 +383,7 @@ export class VirtualCharacterModel {
       const torso = this.parts.get("Torso");
       if (torso) {
         torso.worldCFrame = identityCFrame(0, 3, 0);
+        this.rootBaseCFrame = torso.worldCFrame;
       }
       for (const j of this.joints) {
         j.transform =
@@ -398,6 +401,7 @@ export class VirtualCharacterModel {
     const lowerTorso = this.parts.get("LowerTorso");
     if (lowerTorso) {
       lowerTorso.worldCFrame = identityCFrame(0, 2.2, 0);
+      this.rootBaseCFrame = lowerTorso.worldCFrame;
     }
 
     for (const j of this.joints) {
@@ -429,6 +433,34 @@ export class VirtualCharacterModel {
     this.hipHeight = Number.isFinite(minY) && lowerTorso
       ? Math.max(0.5, lowerTorso.worldCFrame.position.y - minY)
       : 2.0;
+  }
+
+  applyPose(transforms: ReadonlyMap<string, RbxCFrame>): void {
+    const rootName = this.rigType === "R15" ? "LowerTorso" : "Torso";
+    const root = this.parts.get(rootName);
+    if (root) {
+      root.worldCFrame = cframeMultiply(
+        this.rootBaseCFrame,
+        transforms.get(bodyPoseKey("HumanoidRootPart", rootName)) ?? identityCFrame()
+      );
+    }
+
+    const hasGear = this.accessories.some((accessory) => accessory.accessoryKind === "gear");
+    for (const joint of this.joints) {
+      const isGearShoulder =
+        hasGear && (joint.name === "RightShoulder" || joint.name === "Right Shoulder");
+      joint.transform = isGearShoulder
+        ? { position: { x: 0, y: 0, z: 0 }, rotation: GEAR_HOLD_ROT }
+        : transforms.get(bodyPoseKey(joint.part0, joint.part1)) ?? identityCFrame();
+      const parent = this.parts.get(joint.part0);
+      const child = this.parts.get(joint.part1);
+      if (!parent || !child) continue;
+      child.worldCFrame = cframeMultiply(
+        cframeMultiply(cframeMultiply(parent.worldCFrame, joint.c0), joint.transform),
+        cframeInverse(joint.c1)
+      );
+    }
+    this.recomputeAccessories();
   }
 
   /**
@@ -516,6 +548,13 @@ export class VirtualCharacterModel {
    */
   applyGroundOffsetY(offsetY: number): void {
     if (!Number.isFinite(offsetY) || Math.abs(offsetY) < 1e-6) return;
+    this.rootBaseCFrame = {
+      position: {
+        ...this.rootBaseCFrame.position,
+        y: this.rootBaseCFrame.position.y + offsetY,
+      },
+      rotation: this.rootBaseCFrame.rotation,
+    };
     for (const part of this.parts.values()) {
       part.worldCFrame = {
         position: {

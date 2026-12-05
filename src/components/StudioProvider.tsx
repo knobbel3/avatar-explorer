@@ -119,6 +119,10 @@ const INITIAL_AUTH_SESSION: AuthSessionResponse = {
   hasEnvCookie: false,
 };
 
+const AUTH_CHANGE_CHANNEL = "dadah-auth-change";
+let authNonceCounter = 0;
+const nextAuthNonce = () => ++authNonceCounter;
+
 async function compressDataUrlToWebP(rawDataUrl: string): Promise<string> {
   if (typeof window === "undefined" || !rawDataUrl.startsWith("data:image/")) {
     return rawDataUrl;
@@ -339,7 +343,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [prefs, setPrefs] = useState<UserPreferences>(DEFAULT_USER_PREFS);
   const [authSession, setAuthSession] = useState<AuthSessionResponse>(INITIAL_AUTH_SESSION);
   const [authChecking, setAuthChecking] = useState(true);
-  const [authNonce, setAuthNonce] = useState(0);
+  const [authNonce, setAuthNonce] = useState(nextAuthNonce);
 
   const [accountOpen, setAccountOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -399,6 +403,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const authSessionRef = useRef<AuthSessionResponse>(authSession);
   authSessionRef.current = authSession;
+  const authChannelRef = useRef<BroadcastChannel | null>(null);
 
   const seenIdsRef = useRef<Set<number>>(seenIds);
   seenIdsRef.current = seenIds;
@@ -495,6 +500,41 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") {
+      console.warn("Cross-tab Roblox authentication updates are unavailable in this browser.");
+      return;
+    }
+
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel(AUTH_CHANGE_CHANNEL);
+    } catch (error) {
+      console.warn("Unable to listen for cross-tab Roblox authentication updates.", error);
+      return;
+    }
+    let closed = false;
+    authChannelRef.current = channel;
+    channel.onmessage = (event: MessageEvent<unknown>) => {
+      if (event.data !== "changed") return;
+      setAuthNonce(nextAuthNonce());
+      pagePrefetchRef.current.clear();
+      void refreshAuthSession().then((session) => {
+        if (closed) return;
+        explorerBindingsRef.current?.onAuthChanged?.(
+          session,
+          session.status === "authenticated" ? "verified" : "disconnected"
+        );
+      });
+    };
+
+    return () => {
+      closed = true;
+      authChannelRef.current = null;
+      channel.close();
+    };
+  }, [refreshAuthSession]);
+
   // Hydrate IndexedDB (with automatic localStorage migration) + auth session once on boot
   useEffect(() => {
     let cancelled = false;
@@ -576,6 +616,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           if (res.ok && !cancelled) {
             const migrated = (await res.json()) as AuthSessionResponse;
             setAuthSession(migrated);
+            setAuthNonce(nextAuthNonce());
+            authChannelRef.current?.postMessage("changed");
           }
         } catch {
           // ignore
@@ -627,7 +669,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const handleAuthVerified = useCallback(
     (nextSession: AuthSessionResponse, sessionOnly: boolean) => {
       setAuthSession(nextSession);
-      setAuthNonce((n) => n + 1);
+      setAuthNonce(nextAuthNonce());
+      authChannelRef.current?.postMessage("changed");
       updatePrefs({ cookieSessionOnly: sessionOnly });
       pagePrefetchRef.current.clear();
       setAccountOpen(false);
@@ -645,7 +688,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const handleAuthDisconnected = useCallback(
     (nextSession: AuthSessionResponse) => {
       setAuthSession(nextSession);
-      setAuthNonce((n) => n + 1);
+      setAuthNonce(nextAuthNonce());
+      authChannelRef.current?.postMessage("changed");
       pagePrefetchRef.current.clear();
       pushToast("Disconnected Roblox session");
       explorerBindingsRef.current?.onAuthChanged?.(nextSession, "disconnected");

@@ -2,6 +2,7 @@ import type {
   OutfitAssetEntry,
   OutfitBodyColors,
   OutfitDraft,
+  OutfitEmoteEntry,
   OutfitItemAdjustment,
   OutfitRecipe,
   OutfitScales,
@@ -9,8 +10,43 @@ import type {
 
 export const ANIMATION_TYPE_IDS = new Set([24, 48, 49, 50, 51, 52, 53, 54, 55, 56, 61, 78]);
 
+// Roblox documents up to eight equipped emotes, in wheel order:
+// https://create.roblox.com/docs/characters/emotes#add-and-remove-emotes
+// https://create.roblox.com/docs/reference/engine/classes/HumanoidDescription#SetEquippedEmotes
+export const MAX_EMOTE_SLOTS = 8;
+
+const ANIMATION_SLOT_BY_TYPE_ID: Readonly<Record<number, string>> = {
+  48: "ClimbAnimation",
+  49: "DeathAnimation",
+  50: "FallAnimation",
+  51: "IdleAnimation",
+  52: "JumpAnimation",
+  53: "RunAnimation",
+  54: "SwimAnimation",
+  55: "WalkAnimation",
+  56: "PoseAnimation",
+  78: "MoodAnimation",
+};
+
 export function compactAssetType(raw: string): string {
   return (raw || "").toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+export function isEmoteAsset(
+  item: Pick<OutfitAssetEntry, "assetType" | "assetTypeId">
+): boolean {
+  const type = compactAssetType(item.assetType);
+  return item.assetTypeId === 61 || type === "emote" || type === "emoteanimation";
+}
+
+export function getAnimationAssetType(
+  item: Pick<OutfitAssetEntry, "assetType" | "assetTypeId">
+): string {
+  if (isEmoteAsset(item)) return "EmoteAnimation";
+  if (typeof item.assetTypeId === "number") {
+    return ANIMATION_SLOT_BY_TYPE_ID[item.assetTypeId] || item.assetType;
+  }
+  return item.assetType;
 }
 
 export function isAnimationAsset(
@@ -51,11 +87,18 @@ export const SINGLE_SLOT_TYPES = new Set([
   "jumpanimation",
   "fallanimation",
   "climbanimation",
+  "deathanimation",
   "swimanimation",
+  "poseanimation",
   "moodanimation",
 ]);
 
-function normalizeSingleSlotKey(entry: Pick<OutfitAssetEntry, "assetType">): string | null {
+function normalizeSingleSlotKey(
+  entry: Pick<OutfitAssetEntry, "assetType" | "assetTypeId">
+): string | null {
+  if (typeof entry.assetTypeId === "number" && ANIMATION_SLOT_BY_TYPE_ID[entry.assetTypeId]) {
+    return compactAssetType(ANIMATION_SLOT_BY_TYPE_ID[entry.assetTypeId]);
+  }
   const c = compactAssetType(entry.assetType);
   if (c === "tshirt" || c === "shirtgraphic") return "tshirt";
   if (c === "head" || c === "dynamichead") return "head";
@@ -137,7 +180,23 @@ export function cloneOutfitRecipe(recipe: OutfitRecipe): OutfitRecipe {
           }
         : undefined,
     })),
-    ...(recipe.emotes ? { emotes: recipe.emotes.map((e) => ({ ...e })) } : {}),
+    ...(recipe.emotes
+      ? {
+          emotes: recipe.emotes.map((e) => ({
+            ...e,
+            ...(e.cached
+              ? {
+                  cached: {
+                    ...e.cached,
+                    ...(e.cached.bundle !== undefined
+                      ? { bundle: e.cached.bundle ? { ...e.cached.bundle } : null }
+                      : {}),
+                  },
+                }
+              : {}),
+          })),
+        }
+      : {}),
     ...(recipe.defaultShirtApplied !== undefined
       ? { defaultShirtApplied: recipe.defaultShirtApplied }
       : {}),
@@ -193,9 +252,114 @@ export const ROBLOX_CLASSIC_SWATCHES: ReadonlyArray<{ name: string; hex: string 
   { name: "Black", hex: "#111111" },
 ];
 
+export function getEquippedAssetIds(recipe: OutfitRecipe): Set<number> {
+  return new Set([
+    ...recipe.items.map((item) => item.assetId),
+    ...(recipe.emotes || []).map((emote) => emote.assetId),
+  ]);
+}
+
+function firstVacantEmotePosition(emotes: readonly OutfitEmoteEntry[]): number | null {
+  const occupied = new Set(emotes.map((emote) => emote.position));
+  for (let position = 1; position <= MAX_EMOTE_SLOTS; position++) {
+    if (!occupied.has(position)) return position;
+  }
+  return null;
+}
+
+export function getEmoteReplacementPosition(recipe: OutfitRecipe, index: number): number | null {
+  const emotes = recipe.emotes || [];
+  if (!Number.isInteger(index) || index < 0 || index >= emotes.length) return null;
+  const position = emotes[index].position;
+  if (Number.isInteger(position) && position >= 1 && position <= MAX_EMOTE_SLOTS) {
+    return position;
+  }
+  return firstVacantEmotePosition(emotes);
+}
+
+export type EquipEmoteResult = {
+  recipe: OutfitRecipe;
+  status: "equipped" | "already-equipped" | "full" | "invalid-replacement";
+};
+
+export function equipEmoteOnRecipe(
+  recipe: OutfitRecipe,
+  entry: OutfitAssetEntry,
+  replaceIndex?: number
+): EquipEmoteResult {
+  const emotes = recipe.emotes || [];
+  if (
+    emotes.some((emote) => emote.assetId === entry.assetId) ||
+    recipe.items.some((item) => item.assetId === entry.assetId)
+  ) {
+    return { recipe, status: "already-equipped" };
+  }
+
+  const position =
+    replaceIndex === undefined
+      ? emotes.length < MAX_EMOTE_SLOTS
+        ? firstVacantEmotePosition(emotes)
+        : null
+      : getEmoteReplacementPosition(recipe, replaceIndex);
+
+  if (position === null) {
+    return {
+      recipe,
+      status: replaceIndex === undefined ? "full" : "invalid-replacement",
+    };
+  }
+
+  const cloned = cloneOutfitRecipe(recipe);
+  const emote: OutfitEmoteEntry = {
+    assetId: entry.assetId,
+    ...(entry.cached?.name ? { assetName: entry.cached.name } : {}),
+    position,
+    ...(entry.cached
+      ? {
+          cached: {
+            ...entry.cached,
+            ...(entry.cached.bundle !== undefined
+              ? { bundle: entry.cached.bundle ? { ...entry.cached.bundle } : null }
+              : {}),
+          },
+        }
+      : {}),
+  };
+  if (!cloned.emotes) cloned.emotes = [];
+  if (replaceIndex === undefined) cloned.emotes.push(emote);
+  else cloned.emotes[replaceIndex] = emote;
+  return { recipe: cloned, status: "equipped" };
+}
+
+export function removeEmoteAtIndex(recipe: OutfitRecipe, index: number): OutfitRecipe {
+  if (!Number.isInteger(index) || index < 0 || index >= (recipe.emotes?.length || 0)) {
+    throw new RangeError("Emote index is out of range.");
+  }
+  const cloned = cloneOutfitRecipe(recipe);
+  cloned.emotes!.splice(index, 1);
+  return cloned;
+}
+
+export function removeAssetAtIndex(recipe: OutfitRecipe, index: number): OutfitRecipe {
+  if (!Number.isInteger(index) || index < 0 || index >= recipe.items.length) {
+    throw new RangeError("Asset index is out of range.");
+  }
+  const cloned = cloneOutfitRecipe(recipe);
+  cloned.items.splice(index, 1);
+  return cloned;
+}
+
 export function equipAssetOnRecipe(recipe: OutfitRecipe, entry: OutfitAssetEntry): OutfitRecipe {
+  if (isEmoteAsset(entry)) {
+    const result = equipEmoteOnRecipe(recipe, entry);
+    if (result.status === "full") {
+      throw new Error("Emote slots are full; choose a replacement before equipping.");
+    }
+    return result.recipe;
+  }
   const cloned = cloneOutfitRecipe(recipe);
   const existingIdx = cloned.items.findIndex((i) => i.assetId === entry.assetId);
+  const slotKey = normalizeSingleSlotKey(entry);
   if (existingIdx >= 0) {
     // Refresh cached metadata if improved, keep adjustment meta unless caller supplied newer meta
     const prev = cloned.items[existingIdx];
@@ -205,10 +369,14 @@ export function equipAssetOnRecipe(recipe: OutfitRecipe, entry: OutfitAssetEntry
       meta: entry.meta ?? prev.meta,
       cached: entry.cached ?? prev.cached,
     };
+    if (slotKey) {
+      cloned.items = cloned.items.filter(
+        (item, index) => index === existingIdx || normalizeSingleSlotKey(item) !== slotKey
+      );
+    }
     return cloned;
   }
 
-  const slotKey = normalizeSingleSlotKey(entry);
   if (slotKey) {
     cloned.items = cloned.items.filter((item) => normalizeSingleSlotKey(item) !== slotKey);
   }
@@ -216,13 +384,71 @@ export function equipAssetOnRecipe(recipe: OutfitRecipe, entry: OutfitAssetEntry
   return cloned;
 }
 
+export type EquipAssetsResult =
+  | { status: "complete"; recipe: OutfitRecipe }
+  | {
+      status: "needs-emote-replacement";
+      recipe: OutfitRecipe;
+      entry: OutfitAssetEntry;
+      remaining: OutfitAssetEntry[];
+    };
+
+export function equipAssetsOnRecipe(
+  recipe: OutfitRecipe,
+  entries: readonly OutfitAssetEntry[]
+): EquipAssetsResult {
+  let next = recipe;
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (isEmoteAsset(entry)) {
+      const result = equipEmoteOnRecipe(next, entry);
+      if (result.status === "full") {
+        return {
+          status: "needs-emote-replacement",
+          recipe: next,
+          entry,
+          remaining: entries.slice(index + 1),
+        };
+      }
+      next = result.recipe;
+    } else {
+      next = equipAssetOnRecipe(next, entry);
+    }
+  }
+  return { status: "complete", recipe: next };
+}
+
 export function toggleAssetOnRecipe(
   recipe: OutfitRecipe,
   entry: OutfitAssetEntry
-): { recipe: OutfitRecipe; equipped: boolean } {
-  const isAlreadyEquipped = recipe.items.some((i) => i.assetId === entry.assetId);
-  if (isAlreadyEquipped) {
-    return { recipe: removeAssetFromRecipe(recipe, entry.assetId), equipped: false };
+): { recipe: OutfitRecipe; equipped: boolean; needsEmoteReplacement?: boolean } {
+  if (isEmoteAsset(entry)) {
+    const emoteIndex = (recipe.emotes || []).findIndex((emote) => emote.assetId === entry.assetId);
+    if (emoteIndex >= 0) {
+      const next = removeEmoteAtIndex(recipe, emoteIndex);
+      return { recipe: next, equipped: getEquippedAssetIds(next).has(entry.assetId) };
+    }
+    const legacyIndex = recipe.items.findIndex((item) => item.assetId === entry.assetId);
+    if (legacyIndex >= 0) {
+      const next = removeAssetAtIndex(recipe, legacyIndex);
+      return { recipe: next, equipped: getEquippedAssetIds(next).has(entry.assetId) };
+    }
+    const result = equipEmoteOnRecipe(recipe, entry);
+    return {
+      recipe: result.recipe,
+      equipped: result.status === "equipped",
+      ...(result.status === "full" ? { needsEmoteReplacement: true } : {}),
+    };
+  }
+  const existingIndex = recipe.items.findIndex((item) => item.assetId === entry.assetId);
+  if (existingIndex >= 0) {
+    const next = isAnimationAsset(entry)
+      ? removeAssetAtIndex(recipe, existingIndex)
+      : removeAssetFromRecipe(recipe, entry.assetId);
+    return {
+      recipe: next,
+      equipped: getEquippedAssetIds(next).has(entry.assetId),
+    };
   }
   return { recipe: equipAssetOnRecipe(recipe, entry), equipped: true };
 }

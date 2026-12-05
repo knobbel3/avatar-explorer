@@ -22,10 +22,17 @@ import {
   cloneOutfitRecipe,
   createDefaultOutfitDraft,
   createDefaultOutfitRecipe,
-  equipAssetOnRecipe,
+  equipAssetsOnRecipe,
+  equipEmoteOnRecipe,
+  getEmoteReplacementPosition,
+  getEquippedAssetIds,
   isAnimationAsset,
+  isEmoteAsset,
   isWearableAsset,
+  MAX_EMOTE_SLOTS,
+  removeAssetAtIndex,
   removeAssetFromRecipe,
+  removeEmoteAtIndex,
   toggleAssetOnRecipe,
   updateAssetMetaOnRecipe,
 } from "@/lib/outfit-utils";
@@ -74,6 +81,14 @@ interface PassiveAssetPatch {
   bundle?: CachedBundleInfo | null;
 }
 
+interface PendingEmoteEdit {
+  recipe: OutfitRecipe;
+  entry: OutfitAssetEntry;
+  remaining: OutfitAssetEntry[];
+  expectedRecipe: OutfitRecipe;
+  commit: (recipe: OutfitRecipe) => void;
+}
+
 function normalizeCreatorTab(raw: string | null): CreatorCanvasTab | null {
   if (raw === "catalog") return "catalog";
   if (raw === "saved" || raw === "accessories" || raw === "wardrobe") return "saved";
@@ -101,6 +116,7 @@ function isSnapshotMeaningful(draft: OutfitDraft): boolean {
     draft.dirty ||
       draft.linkedOutfitId !== null ||
       draft.recipe.items.length > 0 ||
+      (draft.recipe.emotes?.length || 0) > 0 ||
       draft.name !== "Untitled Outfit"
   );
 }
@@ -158,6 +174,9 @@ export function OutfitCreatorWorkspace() {
 
   const [inspectTarget, setInspectTarget] = useState<ItemDetailTarget | null>(null);
   const [creatorFilter, setCreatorFilter] = useState<CatalogCreatorFilter | null>(null);
+  const [pendingEmoteEdit, setPendingEmoteEdit] = useState<PendingEmoteEdit | null>(null);
+  const pendingEmoteEditRef = useRef<PendingEmoteEdit | null>(null);
+  const emoteDialogRef = useRef<HTMLDivElement | null>(null);
 
   const [initialInspectOutfitId, setInitialInspectOutfitId] = useState<string | null>(null);
   const [initialTagItemKey, setInitialTagItemKey] = useState<string | null>(null);
@@ -170,11 +189,10 @@ export function OutfitCreatorWorkspace() {
     ? outfitsMap.get(draft.linkedOutfitId) || null
     : null;
 
-  const equippedAssetIds = useMemo(() => {
-    const s = new Set<number>();
-    for (const item of draft.recipe.items) s.add(item.assetId);
-    return s;
-  }, [draft.recipe.items]);
+  const equippedAssetIds = useMemo(
+    () => getEquippedAssetIds(draft.recipe),
+    [draft.recipe.items, draft.recipe.emotes]
+  );
 
   const wearablesCount = useMemo(
     () => draft.recipe.items.filter(isWearableAsset).length,
@@ -275,6 +293,110 @@ export function OutfitCreatorWorkspace() {
     },
     [activeOutfitHistoryRef, setDraftAndPersist, updateActiveOutfitHistory]
   );
+
+  const setPendingEmote = useCallback((pending: PendingEmoteEdit | null) => {
+    pendingEmoteEditRef.current = pending;
+    setPendingEmoteEdit(pending);
+  }, []);
+
+  const continueEquipEntries = useCallback(
+    (
+      recipe: OutfitRecipe,
+      entries: readonly OutfitAssetEntry[],
+      expectedRecipe: OutfitRecipe,
+      commit: (recipe: OutfitRecipe) => void
+    ) => {
+      if (draftRef.current.recipe !== expectedRecipe) {
+        setPendingEmote(null);
+        pushToast("The outfit changed. Try equipping those items again.", "error");
+        return;
+      }
+      const result = equipAssetsOnRecipe(recipe, entries);
+      if (result.status === "needs-emote-replacement") {
+        setPendingEmote({ ...result, expectedRecipe, commit });
+      } else {
+        setPendingEmote(null);
+        commit(result.recipe);
+      }
+    },
+    [pushToast, setPendingEmote]
+  );
+
+  const requestEquipEntries = useCallback(
+    (
+      recipe: OutfitRecipe,
+      entries: readonly OutfitAssetEntry[],
+      commit: (recipe: OutfitRecipe) => void
+    ) => {
+      continueEquipEntries(recipe, entries, draftRef.current.recipe, commit);
+    },
+    [continueEquipEntries]
+  );
+
+  const handleReplaceEmote = useCallback(
+    (index: number) => {
+      const pending = pendingEmoteEditRef.current;
+      if (!pending) return;
+      if (draftRef.current.recipe !== pending.expectedRecipe) {
+        setPendingEmote(null);
+        pushToast("The outfit changed. Try equipping those items again.", "error");
+        return;
+      }
+      const result = equipEmoteOnRecipe(pending.recipe, pending.entry, index);
+      if (result.status !== "equipped") {
+        pushToast("That emote cannot be replaced in a valid slot.", "error");
+        return;
+      }
+      continueEquipEntries(result.recipe, pending.remaining, pending.expectedRecipe, pending.commit);
+    },
+    [continueEquipEntries, pushToast, setPendingEmote]
+  );
+
+  const choosingEmote = pendingEmoteEdit !== null;
+  useEffect(() => {
+    if (!choosingEmote) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    emoteDialogRef.current?.querySelector<HTMLButtonElement>("[data-emote-cancel]")?.focus();
+    return () => {
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
+  }, [choosingEmote]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!pendingEmoteEditRef.current) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setPendingEmote(null);
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && ["s", "y", "z"].includes(event.key.toLowerCase())) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const buttons = Array.from(
+        emoteDialogRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") || []
+      );
+      if (buttons.length === 0) return;
+      const first = buttons[0];
+      const last = buttons[buttons.length - 1];
+      if (!emoteDialogRef.current?.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [setPendingEmote]);
 
   const handleUndo = useCallback(() => {
     const curHistory = activeOutfitHistoryRef.current;
@@ -538,26 +660,20 @@ export function OutfitCreatorWorkspace() {
         try {
           const entries = await Promise.all(ids.map((id) => resolveAssetEntry(id)));
           if (startAssetsParam) {
-            let nextRecipe = createDefaultOutfitRecipe("R15");
-            for (const entry of entries) {
-              nextRecipe = equipAssetOnRecipe(nextRecipe, entry);
-            }
-            replaceDraftWithUndo(nextRecipe, "Custom Outfit", null, true);
-            pushToast(`Started new outfit with ${entries.length} items`, "success");
-          } else {
-            applyRecipeEdit((prev) => {
-              let r = prev;
-              for (const entry of entries) {
-                r = equipAssetOnRecipe(r, entry);
-              }
-              return r;
+            requestEquipEntries(createDefaultOutfitRecipe("R15"), entries, (nextRecipe) => {
+              replaceDraftWithUndo(nextRecipe, "Custom Outfit", null, true);
+              pushToast(`Started new outfit with ${entries.length} items`, "success");
             });
-            pushToast(
-              entries.length === 1
-                ? `Tried on "${entries[0].cached?.name || entries[0].assetId}"`
-                : `Added ${entries.length} items to draft`,
-              "success"
-            );
+          } else {
+            requestEquipEntries(draftRef.current.recipe, entries, (nextRecipe) => {
+              applyRecipeEdit(() => nextRecipe);
+              pushToast(
+                entries.length === 1
+                  ? `Tried on "${entries[0].cached?.name || entries[0].assetId}"`
+                  : `Added ${entries.length} items to draft`,
+                "success"
+              );
+            });
           }
         } finally {
           setImportingHandoff(false);
@@ -575,6 +691,7 @@ export function OutfitCreatorWorkspace() {
     hydrated,
     outfitsMapRef,
     pushToast,
+    requestEquipEntries,
     replaceDraftWithUndo,
     searchParams,
     wardrobeMapRef,
@@ -724,27 +841,68 @@ export function OutfitCreatorWorkspace() {
 
   const handleToggleAsset = useCallback(
     (entry: OutfitAssetEntry) => {
-      applyRecipeEdit((prev) => toggleAssetOnRecipe(prev, entry).recipe);
+      const current = draftRef.current.recipe;
+      const result = toggleAssetOnRecipe(current, entry);
+      if (result.needsEmoteReplacement) {
+        requestEquipEntries(current, [entry], (recipe) => applyRecipeEdit(() => recipe));
+      } else if (result.recipe !== current) {
+        applyRecipeEdit(() => result.recipe);
+      }
     },
-    [applyRecipeEdit]
+    [applyRecipeEdit, requestEquipEntries]
   );
 
   const handleToggleBundleAll = useCallback(
     (entries: OutfitAssetEntry[]) => {
       if (entries.length === 0) return;
-      applyRecipeEdit((prev) => {
-        const prevIds = new Set(prev.items.map((i) => i.assetId));
-        const allEquipped = entries.every((e) => prevIds.has(e.assetId));
-        let next = cloneOutfitRecipe(prev);
-        if (allEquipped) {
-          for (const e of entries) next = removeAssetFromRecipe(next, e.assetId);
-        } else {
-          for (const e of entries) next = equipAssetOnRecipe(next, e);
-        }
-        return next;
-      });
+      const current = draftRef.current.recipe;
+      const uniqueEntries = [...new Map(entries.map((entry) => [entry.assetId, entry])).values()];
+      const equipped = getEquippedAssetIds(current);
+      if (uniqueEntries.every((entry) => equipped.has(entry.assetId))) {
+        applyRecipeEdit((prev) => {
+          let next = prev;
+          for (const entry of uniqueEntries) {
+            const itemIndex = next.items.findIndex((item) => item.assetId === entry.assetId);
+            const emoteIndex = (next.emotes || []).findIndex(
+              (emote) => emote.assetId === entry.assetId
+            );
+            if (emoteIndex >= 0 && (isEmoteAsset(entry) || itemIndex < 0)) {
+              next = removeEmoteAtIndex(next, emoteIndex);
+            } else if (itemIndex >= 0) {
+              next = removeAssetAtIndex(next, itemIndex);
+            }
+          }
+          return next;
+        });
+      } else {
+        requestEquipEntries(current, uniqueEntries, (recipe) => applyRecipeEdit(() => recipe));
+      }
     },
-    [applyRecipeEdit]
+    [applyRecipeEdit, requestEquipEntries]
+  );
+
+  const handleRemoveAnimation = useCallback(
+    (index: number) => {
+      const entry = draftRef.current.recipe.items[index];
+      if (!entry || !isAnimationAsset(entry)) {
+        pushToast("That animation is no longer in the outfit.", "error");
+        return;
+      }
+      applyRecipeEdit((prev) => removeAssetAtIndex(prev, index));
+      setSelectedAssetId((current) => (current === entry.assetId ? null : current));
+    },
+    [applyRecipeEdit, pushToast]
+  );
+
+  const handleRemoveEmote = useCallback(
+    (index: number) => {
+      if (!draftRef.current.recipe.emotes?.[index]) {
+        pushToast("That emote is no longer in the outfit.", "error");
+        return;
+      }
+      applyRecipeEdit((prev) => removeEmoteAtIndex(prev, index));
+    },
+    [applyRecipeEdit, pushToast]
   );
 
   const handleRemoveAsset = useCallback(
@@ -1049,6 +1207,7 @@ export function OutfitCreatorWorkspace() {
             authNonce={authNonce}
             onToggleExpand={() => setStageExpanded((v) => !v)}
             onRequireAuth={() => setAccountOpen(true)}
+            onPlaybackNotice={(message) => pushToast(message)}
             onCaptureCustomAngle={(url) => {
               setPendingCustomThumb(url);
               pushToast("Captured current camera angle for thumbnail", "success");
@@ -1177,23 +1336,21 @@ export function OutfitCreatorWorkspace() {
                   onMoreFromCreator={(name) => handleMoreFromCreator(name)}
                   onAddSelectedToDraft={(items) => {
                     if (items.length === 0) return;
-                    applyRecipeEdit((prev) => {
-                      let next = prev;
-                      for (const item of items) {
-                        next = equipAssetOnRecipe(next, wardrobeToEntry(item));
-                      }
-                      return next;
+                    requestEquipEntries(draftRef.current.recipe, items.map(wardrobeToEntry), (next) => {
+                      applyRecipeEdit(() => next);
+                      pushToast(`Added ${items.length} items to active outfit`, "success");
                     });
-                    pushToast(`Added ${items.length} items to active outfit`, "success");
                   }}
                   onStartOutfitFromSelected={(items) => {
                     if (items.length === 0) return;
-                    let next = createDefaultOutfitRecipe("R15");
-                    for (const item of items) {
-                      next = equipAssetOnRecipe(next, wardrobeToEntry(item));
-                    }
-                    replaceDraftWithUndo(next, "Custom Outfit", null, true);
-                    pushToast(`Started new outfit with ${items.length} items`, "success");
+                    requestEquipEntries(
+                      createDefaultOutfitRecipe("R15"),
+                      items.map(wardrobeToEntry),
+                      (next) => {
+                        replaceDraftWithUndo(next, "Custom Outfit", null, true);
+                        pushToast(`Started new outfit with ${items.length} items`, "success");
+                      }
+                    );
                   }}
                 />
               </div>
@@ -1242,6 +1399,16 @@ export function OutfitCreatorWorkspace() {
                   });
                 }}
                 onRemoveAsset={handleRemoveAsset}
+                onRemoveAnimation={handleRemoveAnimation}
+                onRemoveEmote={handleRemoveEmote}
+                onPreviewAnimation={(assetId, label, assetType) => {
+                  const stage = stageRef.current;
+                  if (!stage) {
+                    pushToast("The 3D stage is not ready to preview this animation.", "error");
+                    return;
+                  }
+                  stage.previewAnimation(assetId, label, assetType);
+                }}
                 onClearWearables={handleClearWearables}
                 onUpdateAssetMeta={(assetId, meta: OutfitItemAdjustment | undefined) => {
                   applyRecipeEdit((prev) => updateAssetMetaOnRecipe(prev, assetId, meta), {
@@ -1287,6 +1454,63 @@ export function OutfitCreatorWorkspace() {
         onMoreFromCreator={handleMoreFromCreator}
         onRequireAuth={() => setAccountOpen(true)}
       />
+
+      {pendingEmoteEdit && (
+        <div className="item-detail-backdrop oc-emote-chooser-backdrop">
+          <div
+            ref={emoteDialogRef}
+            className="lightbox-card oc-emote-chooser"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="oc-emote-chooser-title"
+            aria-describedby="oc-emote-chooser-description"
+          >
+            <h2 id="oc-emote-chooser-title">Choose an emote to replace</h2>
+            <p id="oc-emote-chooser-description">
+              Roblox supports {MAX_EMOTE_SLOTS} equipped emotes. Choose an entry to replace with{" "}
+              <strong>{pendingEmoteEdit.entry.cached?.name || `Emote ${pendingEmoteEdit.entry.assetId}`}</strong>.
+              Other imported entries and positions stay unchanged.
+            </p>
+            <div className="oc-emote-choices">
+              {(pendingEmoteEdit.recipe.emotes || []).map((emote, index) => {
+                const replacementPosition = getEmoteReplacementPosition(pendingEmoteEdit.recipe, index);
+                const inRange =
+                  Number.isInteger(emote.position) &&
+                  emote.position >= 1 &&
+                  emote.position <= MAX_EMOTE_SLOTS;
+                const name = emote.assetName || emote.cached?.name || `Emote ${emote.assetId}`;
+                return (
+                  <button
+                    key={`${index}-${emote.assetId}`}
+                    type="button"
+                    className="oc-emote-choice"
+                    disabled={replacementPosition === null}
+                    onClick={() => handleReplaceEmote(index)}
+                    aria-label={`Replace ${name}, ${inRange ? "slot" : "imported slot"} ${emote.position}`}
+                  >
+                    <strong>{name}</strong>
+                    <span>
+                      {inRange ? `Slot ${emote.position}` : `Imported slot ${emote.position}`}
+                      {!inRange && replacementPosition !== null
+                        ? ` → slot ${replacementPosition}`
+                        : ""}
+                      {replacementPosition === null ? " · No valid slot available" : ""}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className="pill-btn"
+              data-emote-cancel
+              onClick={() => setPendingEmote(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

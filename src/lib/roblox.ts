@@ -1,5 +1,13 @@
 import crypto from "node:crypto";
 import { gunzipSync } from "node:zlib";
+import {
+  ANIMATION_PACKS_TAXONOMY,
+  ANIMATIONS_TAXONOMY,
+  CATALOG_MOTION_ASSET_TYPE_IDS,
+  EMOTES_TAXONOMY,
+  isCatalogAnimationPack,
+  MOTION_ASSETS_FILTER_ID,
+} from "./catalog-taxonomy";
 import type {
   AuthenticatedRobloxUser,
   Avatar3DManifestResponse,
@@ -39,6 +47,7 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const THUMB_CACHE_TTL_MS = 3 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 2000;
 const ALLOWED_SIZES = new Set<AvatarSize>(["100x100", "150x150", "352x352", "420x420", "720x720"]);
+const BACKGROUND_ASSET_TYPE_ID = 92;
 
 interface CacheEntry<T> {
   value: T;
@@ -1564,7 +1573,7 @@ async function fetchEconomyAssetSummary(assetId: number): Promise<EconomyAssetSu
   const d = res.data;
   const resale = d.CollectiblesItemDetails?.CollectibleLowestResalePrice ?? null;
   const isForSale = Boolean(d.IsForSale || d.CollectiblesItemDetails?.IsForSale || resale != null);
-  const price = d.IsForSale ? (d.PriceInRobux ?? 0) : resale;
+  const price = d.IsForSale ? (d.PriceInRobux ?? null) : resale;
   const assetTypeId = typeof d.AssetTypeId === "number" ? d.AssetTypeId : null;
   const creatorType =
     d.Creator?.CreatorType === "Group"
@@ -1908,6 +1917,7 @@ interface RobloxOutfitV4Payload {
       rightLegColor?: string;
     };
     assets?: RobloxV2AssetPayload[];
+    emotes?: RobloxAvatarV2Payload["emotes"];
   };
 }
 
@@ -1957,6 +1967,7 @@ export async function getRobloxOutfitSpec(
             }
           : undefined,
         assets: m.assets,
+        emotes: m.emotes,
       };
       resolvedId = Number(m.id) || outfitId;
       resolvedName = m.name || resolvedName;
@@ -1988,7 +1999,7 @@ interface RobloxBundleDetailPayload {
   id?: number;
   name?: string;
   description?: string | null;
-  bundleType?: string;
+  bundleType?: string | number;
   creator?: {
     id?: number;
     name?: string;
@@ -2021,8 +2032,8 @@ function mapBatchEntryToSearchItem(
     return null;
   }
   const isBundle = entry.itemType === "Bundle";
-  if (isBundle && entry.bundleType === 2) return null;
-  if (!isBundle && isNonWearableAnimationAsset({ id: entry.assetType })) return null;
+  const isAnimationBundle = isBundle && entry.bundleType === 2;
+  if (!isBundle && entry.assetType === BACKGROUND_ASSET_TYPE_ID) return null;
 
   const isLimited = Boolean(
     entry.itemRestrictions?.some((r) => /limited/i.test(r)) ||
@@ -2030,21 +2041,23 @@ function mapBatchEntryToSearchItem(
   );
   const resolvedPriceRaw = entry.lowestPrice ?? entry.price ?? null;
   const isOffSale =
-    entry.isOffSale === true ||
-    entry.priceStatus === "Off Sale" ||
-    (entry.priceStatus === "Free"
-      ? false
-      : resolvedPriceRaw === null && entry.priceStatus !== "Free");
-  const price = isOffSale
+    entry.isOffSale === true || entry.priceStatus === "Off Sale"
+      ? true
+      : entry.isOffSale === false || entry.priceStatus === "Free" || resolvedPriceRaw !== null
+        ? false
+        : null;
+  const price = isOffSale === true
     ? null
     : entry.priceStatus === "Free"
       ? 0
       : resolvedPriceRaw;
 
   const assetType = isBundle
-    ? entry.bundleType === 4
-      ? "DynamicHead"
-      : "Bundle"
+    ? entry.bundleType === 2
+      ? "Animation Pack"
+      : entry.bundleType === 4
+        ? "DynamicHead"
+        : "Bundle"
     : (typeof entry.assetType === "number" ? ASSET_TYPE_ID_NAMES[entry.assetType] : undefined) ||
       "Accessory";
 
@@ -2062,7 +2075,8 @@ function mapBatchEntryToSearchItem(
             bi.type === "Asset" &&
             typeof bi.id === "number" &&
             bi.id > 0 &&
-            !isNonWearableAnimationAsset({ id: bi.assetType })
+            bi.assetType !== BACKGROUND_ASSET_TYPE_ID &&
+            (isAnimationBundle || !isNonWearableAnimationAsset({ id: bi.assetType }))
         )
         .map((bi) => ({
           id: bi.id,
@@ -2081,6 +2095,7 @@ function mapBatchEntryToSearchItem(
     name: entry.name || `${isBundle ? "Bundle" : "Asset"} ${entry.id}`,
     assetType,
     ...(typeof entry.assetType === "number" && !isBundle ? { assetTypeId: entry.assetType } : {}),
+    ...(typeof entry.bundleType === "number" && isBundle ? { bundleTypeId: entry.bundleType } : {}),
     description: entry.description ?? null,
     creatorName: entry.creatorName || null,
     creatorType,
@@ -2107,7 +2122,7 @@ export async function getCatalogItemSummary(
   itemType: "Asset" | "Bundle" = "Asset",
   cookie?: string
 ): Promise<CatalogItemSummaryResponse> {
-  const cacheKey = `catalog-summary-v2:${itemType}:${id}`;
+  const cacheKey = `catalog-summary-v3:${itemType}:${id}`;
   const cached = getCached<CatalogItemSummaryResponse>(cacheKey);
   if (cached) return cached;
 
@@ -2133,10 +2148,25 @@ export async function getCatalogItemSummary(
     const collectibleForSale = b.collectibleItemDetail?.saleStatus === "OnSale";
     const isForSale = productForSale || collectibleForSale;
     const price = productForSale
-      ? (b.product?.priceInRobux ?? 0)
+      ? (b.product?.priceInRobux ?? null)
       : collectibleForSale
-        ? (b.collectibleItemDetail?.price ?? 0)
+        ? (b.collectibleItemDetail?.price ?? null)
         : null;
+    const bundleTypeId =
+      typeof b.bundleType === "number"
+        ? b.bundleType
+        : batchEntry?.bundleType ??
+          (b.bundleType && isCatalogAnimationPack(b.bundleType) ? 2 : undefined);
+    const isAnimationBundle =
+      bundleTypeId === 2 || (typeof b.bundleType === "string" && isCatalogAnimationPack(b.bundleType));
+    const bundleAssetType =
+      isAnimationBundle
+        ? "Animation Pack"
+        : typeof b.bundleType === "string"
+          ? b.bundleType
+          : bundleTypeId === 4
+            ? "DynamicHead"
+            : "Bundle";
     const bundleName = b.name || `Bundle ${id}`;
     const bundleInfo: CachedBundleInfo = {
       id,
@@ -2156,7 +2186,16 @@ export async function getCatalogItemSummary(
     );
 
     const resolvedParts: CatalogBundleAssetItem[] = [];
-    const needEcon = rawAssets.filter((it) => typeof it.assetType !== "number");
+    const batchParts = new Map(
+      (batchEntry?.bundledItems || [])
+        .filter((it) => it.type === "Asset" && typeof it.id === "number")
+        .map((it) => [it.id!, it])
+    );
+    const needEcon = rawAssets.filter(
+      (it) =>
+        typeof it.assetType !== "number" &&
+        typeof batchParts.get(it.id)?.assetType !== "number"
+    );
     const econMap = new Map<number, EconomyAssetSummary | null>();
     if (needEcon.length > 0) {
       for (const chunk of chunkArray(needEcon, 8)) {
@@ -2170,15 +2209,19 @@ export async function getCatalogItemSummary(
     for (const it of rawAssets) {
       const econ = econMap.get(it.id) || null;
       const assetTypeId =
-        typeof it.assetType === "number" ? it.assetType : (econ?.assetTypeId ?? undefined);
+        typeof it.assetType === "number"
+          ? it.assetType
+          : batchParts.get(it.id)?.assetType ?? econ?.assetTypeId ?? undefined;
+      if (assetTypeId === BACKGROUND_ASSET_TYPE_ID) continue;
       const assetType =
         (typeof assetTypeId === "number" ? ASSET_TYPE_ID_NAMES[assetTypeId] : undefined) ||
         econ?.assetType ||
         "Asset";
-      if (isNonWearableAnimationAsset({ id: assetTypeId, name: assetType })) {
-        continue;
-      }
-      if (!assetTypeId && !econ?.assetType && /mood|animation/i.test(it.name || "")) {
+      if (
+        !isAnimationBundle &&
+        (isNonWearableAnimationAsset({ id: assetTypeId, name: assetType }) ||
+          (!assetTypeId && !econ?.assetType && /mood|animation/i.test(it.name || "")))
+      ) {
         continue;
       }
       resolvedParts.push({
@@ -2221,7 +2264,8 @@ export async function getCatalogItemSummary(
       id,
       itemType: "Bundle",
       name: bundleName,
-      assetType: b.bundleType || "Bundle",
+      assetType: bundleAssetType,
+      ...(bundleTypeId !== undefined ? { bundleTypeId } : {}),
       description: b.description ?? batchEntry?.description ?? null,
       creatorName: b.creator?.name || batchEntry?.creatorName || null,
       creatorType,
@@ -2257,11 +2301,27 @@ export async function getCatalogItemSummary(
     throw new RobloxApiError("Catalog asset not found on Roblox", 404);
   }
 
-  const isOffSale = econ ? econ.isOffSale : Boolean(batchEntry?.isOffSale);
-  const price = econ ? econ.price : (batchEntry?.lowestPrice ?? batchEntry?.price ?? null);
+  const assetTypeId = econ?.assetTypeId ?? batchEntry?.assetType ?? undefined;
+  if (assetTypeId === BACKGROUND_ASSET_TYPE_ID) {
+    throw new RobloxApiError("Backgrounds are not supported in Creator", 400);
+  }
+  const isOffSale =
+    econ?.isOffSale ??
+    (batchEntry?.isOffSale === true || batchEntry?.priceStatus === "Off Sale"
+      ? true
+      : batchEntry?.isOffSale === false ||
+          batchEntry?.priceStatus === "Free" ||
+          batchEntry?.lowestPrice != null ||
+          batchEntry?.price != null
+        ? false
+        : null);
+  const price =
+    econ?.price ??
+    (batchEntry?.priceStatus === "Free"
+      ? 0
+      : batchEntry?.lowestPrice ?? batchEntry?.price ?? null);
   const shouldCheckBundle = isOffSale === true || price == null;
   const bundle = shouldCheckBundle ? await fetchAssetPrimaryBundle(id) : undefined;
-  const assetTypeId = econ?.assetTypeId ?? batchEntry?.assetType ?? undefined;
   const assetType =
     econ?.assetType ||
     (typeof assetTypeId === "number" ? ASSET_TYPE_ID_NAMES[assetTypeId] : undefined) ||
@@ -2418,7 +2478,7 @@ export async function refreshCatalogPricesBatch(
   if (bundleIds.length > 0) {
     await Promise.all(
       bundleIds.slice(0, 20).map(async (id) => {
-        cache.delete(`catalog-summary-v2:Bundle:${id}`);
+        cache.delete(`catalog-summary-v3:Bundle:${id}`);
         try {
           const b = await getCatalogItemSummary(id, "Bundle", cookie);
           out[b.key] = {
@@ -2499,7 +2559,7 @@ export async function searchCatalogItems(params: {
   const cookie = cleanRobloxCookie(params.cookie);
 
   const cacheKey = [
-    "catalog-search-v2",
+    "catalog-search-v3",
     cookie ? "auth" : "anon",
     useExplicitTypes ? `a:${assetTypeIds.join(",")}|b:${bundleTypeIds.join(",")}` : `t:${taxonomy || DEFAULT_ALL_TAXONOMY}`,
     keyword.toLowerCase(),
@@ -2581,10 +2641,14 @@ export async function searchCatalogItems(params: {
         if (typeof entry?.id !== "number" || !Number.isFinite(entry.id) || entry.id <= 0) {
           return false;
         }
-        if (entry.itemType === "Bundle") {
-          return entry.bundleType !== 2;
-        }
-        return !isNonWearableAnimationAsset({ id: entry.assetType });
+        return (
+          entry.assetType !== BACKGROUND_ASSET_TYPE_ID &&
+          !entry.taxonomy?.some(
+            (taxonomy) =>
+              taxonomy.taxonomyId === "ijFKKMZq6jV4gkJQC4v7L1" ||
+              /^backgrounds?$/i.test(taxonomy.taxonomyName || "")
+          )
+        );
       }
     );
 
@@ -2629,8 +2693,8 @@ const FALLBACK_CATALOG_TAXONOMY: CatalogTaxonomyResponse = {
       label: "All",
       taxonomy: "tZsUsd2BqGViQrJ9Vs3Wah",
       categoryId: 1,
-      assetTypeIds: [11, 2, 12, 17, 18, 19, 8, 41, 42, 43, 44, 45, 46, 47, 64, 65, 68, 67, 66, 69, 72],
-      bundleTypeIds: [1, 3, 4],
+      assetTypeIds: [11, 2, 12, 17, 18, 19, 8, 41, 42, 43, 44, 45, 46, 47, 64, 65, 68, 67, 66, 69, 72, ...CATALOG_MOTION_ASSET_TYPE_IDS, 61],
+      bundleTypeIds: [1, 2, 3, 4],
       subcategories: [],
     },
     {
@@ -2701,6 +2765,38 @@ const FALLBACK_CATALOG_TAXONOMY: CatalogTaxonomyResponse = {
         { id: "eyebrows", label: "Eyebrows", taxonomy: "1cMbsG373EMD4ncRqGhtyZ" },
       ],
     },
+    {
+      id: "animations",
+      label: "Animations",
+      taxonomy: ANIMATIONS_TAXONOMY,
+      categoryId: 12,
+      assetTypeIds: [61],
+      bundleTypeIds: [2],
+      subcategories: [
+        {
+          id: "animationbundles",
+          label: "Animation Packs",
+          taxonomy: ANIMATION_PACKS_TAXONOMY,
+          assetTypeIds: [],
+          bundleTypeIds: [2],
+          subcategoryId: 38,
+        },
+        {
+          id: "emoteanimations",
+          label: "Emotes",
+          taxonomy: EMOTES_TAXONOMY,
+          assetTypeIds: [61],
+          bundleTypeIds: [],
+          subcategoryId: 39,
+        },
+        {
+          id: MOTION_ASSETS_FILTER_ID,
+          label: "Motion Assets",
+          assetTypeIds: [...CATALOG_MOTION_ASSET_TYPE_IDS],
+          bundleTypeIds: [],
+        },
+      ],
+    },
   ],
 };
 
@@ -2724,7 +2820,7 @@ interface RobloxNavMenuResponse {
 }
 
 export async function getCatalogTaxonomy(): Promise<CatalogTaxonomyResponse> {
-  const cacheKey = "catalog-taxonomy-v1";
+  const cacheKey = "catalog-taxonomy-v2";
   const cached = getCached<CatalogTaxonomyResponse>(cacheKey);
   if (cached) return cached;
 
@@ -2738,20 +2834,33 @@ export async function getCatalogTaxonomy(): Promise<CatalogTaxonomyResponse> {
 
     const categories: CatalogTaxonomyCategory[] = [];
     for (const c of res.data.categories) {
-      const catKey = (c.category || c.name || "").trim().toLowerCase();
-      if (!c.taxonomy || catKey === "avataranimations" || catKey === "animations" || catKey === "backgrounds") {
+      const rawCatKey = (c.category || c.name || "").trim().toLowerCase();
+      const compactCatKey = rawCatKey.replace(/[\s_-]+/g, "");
+      if (!c.taxonomy || /^(?:avatar)?backgrounds?$/.test(compactCatKey)) {
         continue;
       }
+      const catKey = compactCatKey === "avataranimations" ? "animations" : rawCatKey;
       const subs: CatalogTaxonomySubcategory[] = (c.subcategories || [])
-        .filter((s) => Boolean(s.taxonomy && s.name))
+        .filter((s) =>
+          Boolean(s.name && (s.taxonomy || s.assetTypeIds?.length || s.bundleTypeIds?.length))
+        )
         .map((s) => ({
-          id: (s.subcategory || s.name || s.taxonomy!).toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+          id: (s.subcategory || s.name!).toLowerCase().replace(/[^a-z0-9]+/g, "-"),
           label: s.name!,
-          taxonomy: s.taxonomy!,
+          taxonomy: s.taxonomy || null,
           assetTypeIds: s.assetTypeIds || [],
           bundleTypeIds: s.bundleTypeIds || [],
           subcategoryId: s.subcategoryId ?? null,
         }));
+
+      if (catKey === "animations" && !subs.some((s) => s.id === MOTION_ASSETS_FILTER_ID)) {
+        subs.push({
+          id: MOTION_ASSETS_FILTER_ID,
+          label: "Motion Assets",
+          assetTypeIds: [...CATALOG_MOTION_ASSET_TYPE_IDS],
+          bundleTypeIds: [],
+        });
+      }
 
       categories.push({
         id: catKey,
@@ -2765,6 +2874,12 @@ export async function getCatalogTaxonomy(): Promise<CatalogTaxonomyResponse> {
     }
 
     if (categories.length > 0) {
+      if (!categories.some((category) => category.id === "animations")) {
+        const fallbackAnimations = FALLBACK_CATALOG_TAXONOMY.categories.find(
+          (category) => category.id === "animations"
+        );
+        if (fallbackAnimations) categories.push(fallbackAnimations);
+      }
       const result: CatalogTaxonomyResponse = { categories };
       setCached(cacheKey, result, 60 * 60 * 1000);
       return result;
@@ -2910,16 +3025,28 @@ export async function getCatalogRecommendations(
       const collectibleForSale = b.collectibleItemDetail?.saleStatus === "OnSale";
       const isForSale = productForSale || collectibleForSale;
       const price = productForSale
-        ? (b.product?.priceInRobux ?? 0)
+        ? (b.product?.priceInRobux ?? null)
         : collectibleForSale
-          ? (b.collectibleItemDetail?.price ?? 0)
+          ? (b.collectibleItemDetail?.price ?? null)
           : null;
+      const bundleTypeId =
+        typeof b.bundleType === "number"
+          ? b.bundleType
+          : b.bundleType && isCatalogAnimationPack(b.bundleType)
+            ? 2
+            : undefined;
       return {
         key: `Bundle:${b.id}`,
         id: b.id,
         itemType: "Bundle",
         name: b.name || `Bundle ${b.id}`,
-        assetType: b.bundleType || "Bundle",
+        assetType:
+          bundleTypeId === 2
+            ? "Animation Pack"
+            : typeof b.bundleType === "string"
+              ? b.bundleType
+              : "Bundle",
+        ...(bundleTypeId !== undefined ? { bundleTypeId } : {}),
         description: b.description ?? null,
         creatorName: b.creator?.name || null,
         creatorType:
@@ -3387,7 +3514,8 @@ export async function getRobloxAssetBinary(
   cookie?: string,
   assetFormat?: RobloxAssetFormat
 ): Promise<{ bytes: Uint8Array; contentType: string; assetTypeId: number | null }> {
-  const locCacheKey = `asset-loc:${assetId}:${assetFormat || "source"}`;
+  const cacheScope = cookie ? `auth:${cookieFingerprint(cookie)}` : "anonymous";
+  const locCacheKey = `asset-loc:${cacheScope}:${assetId}:${assetFormat || "source"}`;
   let cachedLoc = getCached<{ location: string; assetTypeId: number | null }>(locCacheKey);
 
   if (!cachedLoc) {
@@ -3424,7 +3552,13 @@ export async function getRobloxAssetBinary(
     if (!res.ok || !location) {
       const msg =
         res.data?.errors?.[0]?.message || `Asset ${assetId} unavailable (HTTP ${res.status})`;
-      throw new RobloxApiError(msg, res.status || 404);
+      const errorCode = res.data?.errors?.[0]?.code;
+      const status = res.status >= 400 && res.status <= 599
+        ? res.status
+        : typeof errorCode === "number" && errorCode >= 400 && errorCode <= 599
+          ? errorCode
+          : 502;
+      throw new RobloxApiError(msg, status);
     }
 
     if (!isAllowedRobloxCdnUrl(location)) {

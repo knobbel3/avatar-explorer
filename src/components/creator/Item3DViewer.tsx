@@ -66,6 +66,7 @@ export function Item3DViewer({
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsAuth, setNeedsAuth] = useState(false);
+  const [warnings, setWarnings] = useState<string[]>([]);
   const composedRef = useRef<ComposedAvatarResult | null>(null);
 
   const fallbackRecipe: OutfitRecipe = useMemo(() => {
@@ -108,6 +109,7 @@ export function Item3DViewer({
       }
     };
 
+    setWarnings([]);
     if (engine === "local") {
       cleanupComposed();
       setScene(null);
@@ -121,6 +123,7 @@ export function Item3DViewer({
 
           const composed = await composeOutfitAvatar(fallbackRecipe, {
             signal: controller.signal,
+            cacheScope: String(authNonce),
           });
           if (cancelled || controller.signal.aborted) {
             composed.dispose();
@@ -128,6 +131,7 @@ export function Item3DViewer({
           }
 
           composedRef.current = composed;
+          setWarnings(composed.warnings);
           setScene({
             object: composed.root,
             aabb: composed.aabb,
@@ -210,6 +214,7 @@ export function Item3DViewer({
       scene={scene}
       loading={fetching}
       error={errorMsg}
+      warnings={warnings}
       loadingLabel={engine === "local" ? "Composing 3D preview..." : "Loading 3D preview..."}
       lightingMode="static"
       defaultAutoRotate
